@@ -1,0 +1,18 @@
+[Unit]
+Description=Rove server and Web workspace
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/rove
+EnvironmentFile=%h/.config/rove/daemon.env
+ExecStart=%h/.local/lib/rove/current/rove-daemon --codex
+UMask=0077
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

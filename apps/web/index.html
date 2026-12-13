@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>Rove · 工作，随手接回</title>
+  <link rel="icon" href="/rove-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <script src="/vendor/xterm.js" defer></script>
+  <script src="/vendor/marked.js" defer></script>
+  <script src="/vendor/purify.js" defer></script>
+  <script src="/vendor/highlight.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/conversation.js" defer></script>
+  <script src="/management.js" defer></script>
+  <script src="/files.js" defer></script>
+  <script src="/terminal.js" defer></script>
+  <script src="/operations.js" defer></script>
+</head>
+<body>
+  <div class="app-shell" id="app-shell" inert>
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="/"><img src="/rove-mark.svg" alt=""><span>Rove<small>工作，随手接回。</small></span></a>
+      <button class="new-task" id="new-task" type="button"><span aria-hidden="true">+</span> 新建任务</button>
+      <div class="quick-actions"><button id="open-attention" type="button">待处理 <span id="attention-count">0</span></button><button id="open-notifications" type="button">通知 <span id="notification-count">0</span></button><button id="open-settings" type="button">设置</button></div>
+      <div class="quick-actions"><button id="open-files" type="button">文件与产物</button><button id="open-timeline" type="button">历史操作</button><button id="open-terminal" type="button">终端</button></div>
+      <div class="workspace-picker">
+        <div class="field-label"><label for="workspace">工作区</label><details class="help"><summary aria-label="工作区说明">?</summary><p>Codex 会在这个目录中读写文件和运行工具。每个新任务使用独立的 Codex 会话。</p></details></div>
+        <select id="workspace" aria-describedby="workspace-path"></select>
+        <p id="workspace-path" class="workspace-path"></p>
+        <div class="model-options"><label for="model">模型</label><select id="model"><option value="">沿用原生设置</option></select><label for="effort">思考强度</label><select id="effort"><option value="">沿用原生设置</option></select></div>
+      </div>
+      <div class="list-heading"><h2>电脑上的会话</h2><button id="refresh-tasks" class="text-button" type="button">刷新</button></div>
+      <div class="session-tabs" role="group" aria-label="会话范围"><button id="live-tasks" type="button" aria-pressed="true">当前</button><button id="past-tasks" type="button" aria-pressed="false">历史</button><button id="archived-tasks" type="button" aria-pressed="false">已归档</button></div>
+      <div id="live-filters"><input id="live-query" type="search" placeholder="筛选当前会话" aria-label="筛选当前会话"><select id="live-status" aria-label="按会话状态筛选"><option value="all">全部状态</option><option value="attention">待处理</option><option value="running">正在执行</option><option value="idle">已结束</option><option value="offline">离线</option></select></div>
+      <form id="history-search" hidden><input id="history-query" type="search" placeholder="搜索历史会话" aria-label="搜索历史会话" maxlength="100"></form>
+      <nav id="task-list" class="task-list" aria-label="任务列表"><p class="list-empty">从新建一个任务开始。</p></nav>
+      <button id="more-tasks" class="text-button" type="button" hidden>更多历史会话</button>
+      <footer class="sidebar-footer"><span class="machine-symbol" aria-hidden="true"></span><div><strong>这台电脑</strong><span id="engine-label">连接中</span></div><button id="logout" class="text-button" type="button">断开</button></footer>
+    </aside>
+    <main class="workspace-main">
+      <header class="task-header">
+        <button id="menu-toggle" class="text-button menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false">任务</button>
+        <div class="task-heading"><h1 id="task-title">开始一项工作</h1><p id="task-meta">选择工作区，让 Codex 帮你完成任务。</p></div>
+        <span id="connection" class="connection" role="status">连接中</span>
+        <button id="theme-toggle" class="text-button" type="button" aria-label="切换深浅主题">深色</button>
+        <button id="open-session" class="text-button" type="button" hidden>管理</button>
+        <button id="interrupt" class="stop-button" type="button" hidden>停止</button>
+      </header>
+      <div class="status-dock"><div id="error-banner" class="error-banner" role="alert" hidden><span id="error-message"></span><button id="retry-action" type="button" hidden>重试原操作</button><button id="dismiss-error" class="text-button" type="button" aria-label="关闭错误信息">关闭</button></div><div id="operation-result" class="operation-result" role="status" hidden></div></div>
+      <section id="conversation" class="conversation" aria-label="任务对话" tabindex="0">
+        <button id="earlier-messages" class="history-link" type="button" hidden>查看更早记录</button>
+        <div id="welcome" class="welcome">
+          <span class="eyebrow">YOUR COMPUTER. YOUR CODEX.</span>
+          <h2>你想完成什么？</h2>
+          <p>从左侧接回电脑上的已有会话，或描述一项新任务。<br>查看执行，在需要时做出决定。</p>
+          <div class="suggestions">
+            <button type="button" data-suggestion="explore"><strong>了解这个目录</strong><span>查看文件，让 Codex 介绍当前工作区。</span><span aria-hidden="true">→</span></button>
+            <button type="button" data-suggestion="build"><strong>写一个小程序</strong><span>创建待办工具，运行它并检查结果。</span><span aria-hidden="true">→</span></button>
+            <button type="button" data-suggestion="rove"><strong>读懂 Rove 项目</strong><span>从源码了解架构与当前实现。</span><span aria-hidden="true">→</span></button>
+          </div>
+          <p class="welcome-footnote">选择下面的建议会填入输入框，由你决定何时发送。</p>
+        </div>
+        <div id="messages" class="messages"></div>
+        <p id="history-note" class="history-note" hidden>这里显示最近的对话与输出；完整原生记录保留在电脑上的 Codex 会话中。</p>
+        <div id="working" class="working" role="status" hidden><span class="working-dot"></span><span>Codex 正在工作</span></div>
+      </section>
+      <section id="requests" class="request-dock" aria-label="需要你处理" hidden></section>
+      <div class="composer-area">
+        <button id="jump-latest" class="text-button" type="button" hidden>查看最新输出 ↓</button>
+        <button id="resume-task" class="secondary-button" type="button" hidden>恢复此会话</button>
+        <button id="unarchive-task" class="secondary-button" type="button" hidden>取消归档</button>
+        <form id="composer" class="composer">
+          <div class="conversation-options"><label for="collaboration-mode">模式</label><select id="collaboration-mode"><option value="">沿用原生模式</option><option value="default">执行</option><option value="plan">Plan 规划</option></select><span id="native-mode"></span><button id="open-goal" class="text-button" type="button">Goal 目标</button></div>
+          <div id="goal-state" class="goal-state" hidden></div>
+          <div id="input-parts" class="input-parts"></div>
+          <label for="prompt" class="sr-only">发送给 Codex 的任务</label>
+          <textarea id="prompt" rows="2" placeholder="描述你想完成的任务…" maxlength="8192"></textarea>
+          <div id="attachment-list" class="attachment-list" aria-live="polite"></div>
+          <div class="composer-toolbar"><button id="attach-file" class="text-button" type="button">添加附件</button><input id="attachment-input" type="file" multiple hidden><span id="composer-context">Enter 发送 · Shift + Enter 换行</span><button id="send" class="primary-button" type="submit">发送 <span aria-hidden="true">↑</span></button></div>
+        </form>
+        <div class="composer-foot"><span id="composer-hint">每个新任务都是一个真实、独立的 Codex 会话。</span><details id="session-info"><summary>会话信息</summary><dl id="session-details"></dl></details></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="goal-dialog" class="management-dialog" aria-labelledby="goal-title"><h2 id="goal-title">原生 Goal</h2><form id="goal-form"><label for="goal-objective">目标</label><textarea id="goal-objective" rows="4" maxlength="8192" required></textarea><div class="field-label"><label for="goal-budget">Token 预算</label><details class="help"><summary aria-label="目标预算说明">?</summary><p>由电脑端 Codex 执行与计量。设置目标可能启动持续执行；暂停目标与停止当前回合是独立操作。</p></details></div><input id="goal-budget" type="number" min="1" step="1" placeholder="不设置上限"><p id="goal-operation" role="status"></p><div class="dialog-actions"><button class="primary-button" type="submit">保存并启用</button><button id="goal-pause" type="button">暂停</button><button id="goal-complete" type="button">标记完成</button><button id="goal-clear" type="button">清除目标</button><button id="goal-close" type="button">关闭</button></div></form></dialog>
+  <section id="login" class="login-layer" aria-labelledby="login-title">
+    <div class="login-panel"><form id="login-form">
+      <img src="/rove-mark.svg" alt="Rove" width="48" height="48">
+      <h1 id="login-title">接回你的工作</h1>
+      <p>连接本机服务，即可在浏览器中操作真实 Codex。</p>
+      <div class="field-label"><label for="access-key">连接密钥</label><details class="help"><summary aria-label="连接密钥说明">?</summary><p>使用启动服务时提供的测试 Token。密钥只保存在当前页面内存中。</p></details></div>
+      <input id="access-key" type="password" autocomplete="off" required minlength="16" maxlength="1024" placeholder="输入本机服务的连接密钥">
+      <p id="login-error" class="login-error" role="alert"></p>
+      <button id="login-button" class="primary-button" type="submit">连接工作台</button>
+      <span class="login-caption">执行与账号凭据留在这台电脑上。</span>
+    </form><details class="pair-login"><summary>使用一次性配对票据</summary><form id="pair-form"><label for="pair-name">设备名称</label><input id="pair-name" required maxlength="80" placeholder="例如：我的浏览器"><label for="pair-ticket">配对票据</label><input id="pair-ticket" type="password" required maxlength="64" autocomplete="off"><p id="pair-error" role="status"></p><button class="primary-button" type="submit">配对并连接</button></form></details></div>
+  </section>
+  <dialog id="history-dialog" aria-labelledby="history-title"><header><h2 id="history-title">更早的记录</h2><button id="close-history" class="text-button" type="button">返回当前对话</button></header><div id="history-messages"></div><footer><span id="history-page-status" role="status"></span><button id="previous-page" class="secondary-button" type="button">再往前一页</button></footer></dialog>
+  <dialog id="session-dialog" class="management-dialog" aria-labelledby="session-title"><header><h2 id="session-title">管理会话</h2><button class="text-button" data-close="session-dialog" type="button">关闭</button></header><form id="rename-form"><label for="session-name">会话名称</label><input id="session-name" maxlength="100" required><button class="secondary-button" type="submit">保存名称</button></form><p id="session-operation-state" role="status"></p><button id="archive-task" class="secondary-button" type="button">归档此会话</button><p class="muted-copy">归档前须结束当前回合。取消归档后，需要明确恢复才会继续执行。</p></dialog>
+  <dialog id="attention-dialog" class="management-dialog" aria-labelledby="attention-title"><header><h2 id="attention-title">需要你处理</h2><button class="text-button" data-close="attention-dialog" type="button">关闭</button></header><p id="attention-state" role="status"></p><div id="attention-list" class="management-list"></div><button id="refresh-attention" class="secondary-button" type="button">刷新待处理</button></dialog>
+  <dialog id="notifications-dialog" class="management-dialog" aria-labelledby="notifications-title"><header><h2 id="notifications-title">通知</h2><button class="text-button" data-close="notifications-dialog" type="button">关闭</button></header><p class="muted-copy">点击后查看当前会话；旧提醒不能直接批准操作。</p><div id="notification-list" class="management-list"></div><button id="more-notifications" class="secondary-button" type="button" hidden>更早的通知</button><p id="notification-state" role="status"></p></dialog>
+  <dialog id="settings-dialog" class="management-dialog settings-dialog" aria-labelledby="settings-title"><header><h2 id="settings-title">这台电脑</h2><button class="text-button" data-close="settings-dialog" type="button">关闭</button></header><p id="settings-state" role="status"></p><section><h3>通知偏好</h3><form id="notification-preferences"><label class="check-label"><input id="notify-waiting" type="checkbox">需要审批或回答时提醒</label><label class="check-label"><input id="notify-finished" type="checkbox">回合结束时提醒</label><button class="secondary-button" type="submit">保存偏好</button></form><button id="enable-browser-notifications" class="text-button" type="button">启用浏览器通知</button><p id="browser-notification-state" class="muted-copy"></p></section><section id="workspace-settings"><h3>工作区</h3><div id="workspace-list" class="management-list"></div><form id="workspace-form"><label for="workspace-name">名称</label><input id="workspace-name" maxlength="60" required><label for="workspace-directory">电脑上的目录</label><input id="workspace-directory" maxlength="1024" required placeholder="输入已有目录的绝对路径"><button class="secondary-button" type="submit">添加工作区</button></form></section><section id="device-settings"><h3>已授权设备</h3><div id="device-list" class="management-list"></div><form id="ticket-form"><label for="ticket-endpoint">手机可达的服务地址</label><input id="ticket-endpoint" type="url" maxlength="256" placeholder="https://HOST:PORT"><p class="muted-copy" id="ticket-help"></p><label for="ticket-scope">新设备权限</label><select id="ticket-scope"><option value="control">查看并操作</option><option value="read">仅查看</option></select><button class="secondary-button" type="submit">生成配对码</button></form><div id="ticket-result" hidden><canvas hidden id="ticket-qr" role="img" aria-label="Rove 一次性配对二维码"></canvas><label for="issued-ticket">配对票据</label><textarea id="issued-ticket" rows="3" readonly></textarea><p id="ticket-expiry" class="muted-copy"></p><button id="copy-ticket" class="text-button" type="button">复制票据</button></div></section><section><h3>连接与资源</h3><dl id="diagnostic-values"></dl><button id="refresh-settings" class="secondary-button" type="button">刷新状态</button></section></dialog>
+  <dialog id="files-dialog" class="management-dialog" aria-labelledby="files-title"><header><h2 id="files-title">文件与产物</h2><button class="text-button" type="button" data-close="files-dialog">关闭</button></header><p id="files-state" role="status"></p><nav class="file-navigation"><button id="files-parent" class="text-button" type="button">上一级</button><code id="files-path"></code><button id="files-refresh" class="text-button" type="button">刷新</button></nav><div id="workspace-files" class="management-list"></div><h3>已上传与导出的文件</h3><div id="artifact-files" class="management-list"></div><pre id="file-preview" class="file-preview" hidden></pre></dialog>
+  <dialog id="timeline-dialog" class="management-dialog" aria-labelledby="timeline-title"><header><h2 id="timeline-title">历史分支与回退</h2><button class="text-button" type="button" data-close="timeline-dialog">关闭</button></header><p>分支创建新的原生会话。回退删除所选回合及之后的对话历史，工作区文件不会回退。</p><button id="fork-task" class="secondary-button" type="button">从完整历史创建分支</button><p id="timeline-state" role="status"></p><div id="timeline-list" class="management-list"></div><button id="timeline-more" class="text-button" type="button" hidden>更早的回合</button><section id="revert-confirm" hidden><p id="revert-target"></p><label class="check-label"><input id="revert-understood" type="checkbox">我确认只回退对话，已保存需要保留的内容。</label><button id="revert-submit" class="secondary-button" type="button" disabled>回退所选历史</button></section></dialog>
+  <dialog id="terminal-dialog" class="management-dialog terminal-dialog" aria-labelledby="terminal-title"><header><h2 id="terminal-title">原生终端</h2><button class="text-button" type="button" data-close="terminal-dialog">返回工作台</button></header><p class="muted-copy">直接操作电脑上的真实 CLI。关闭窗口仅断开观看，进程继续运行。输入租约只协调 Rove 页面，电脑上的本地终端仍可操作。</p><div class="terminal-layout"><aside><button id="terminal-refresh" class="text-button" type="button">刷新终端</button><div id="terminal-list" class="management-list"></div><form id="terminal-create"><label for="terminal-profile">新终端</label><select id="terminal-profile"></select><label for="terminal-name">名称</label><input id="terminal-name" required maxlength="128" value="工作终端"><p class="muted-copy">使用左侧选定的工作区。Agent 登录与权限询问在原生终端中处理。</p><button class="secondary-button" type="submit">启动并打开</button></form></aside><section><div class="terminal-toolbar"><button id="terminal-acquire" class="secondary-button" type="button" disabled>取得输入控制</button><button id="terminal-takeover" class="text-button" type="button" hidden>接管输入</button><button id="terminal-release" class="text-button" type="button" disabled>释放</button><button id="terminal-fit" class="text-button" type="button" disabled>适应窗口</button><button id="terminal-reconnect" class="text-button" type="button" disabled>重新连接</button><button id="terminal-stop" class="text-button" type="button" disabled>结束此终端</button></div><p id="terminal-state" role="status">选择一个终端，或启动新的 Shell / Agent。</p><div id="terminal-screen" tabindex="0" aria-label="原生终端画面"></div><div id="terminal-keys" class="terminal-toolbar"><button type="button" data-key="interrupt">Ctrl+C</button><button type="button" data-key="escape">Esc</button><button type="button" data-key="tab">Tab</button><button type="button" data-key="up">↑</button><button type="button" data-key="down">↓</button><button type="button" data-key="left">←</button><button type="button" data-key="right">→</button></div><section id="terminal-paste-panel" hidden><label for="terminal-paste">确认多行粘贴</label><textarea id="terminal-paste" rows="5" maxlength="4000"></textarea><p class="muted-copy">以下内容将作为括号粘贴发送；请检查命令后再确认。</p><button id="terminal-paste-send" class="secondary-button" type="button">确认粘贴</button><button id="terminal-paste-cancel" class="text-button" type="button">取消</button></section><section id="terminal-stop-panel" hidden><p>结束将终止这个由 Rove 创建的终端及其当前进程。</p><button id="terminal-stop-confirm" class="stop-button" type="button">确认结束</button><button id="terminal-stop-cancel" class="text-button" type="button">取消</button></section></section></div></dialog>
+</body>
+</html>

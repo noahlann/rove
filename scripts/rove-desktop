@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+export PATH="$HOME/.local/bin:$HOME/.local/share/pnpm:$HOME/.grok/bin:$PATH"
+if ! command -v node >/dev/null && [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+  set +u
+  source "$HOME/.nvm/nvm.sh"
+  set -u
+fi
+if [[ "${1:-}" == cli ]]; then
+  shift
+  exec bash "$scripts/rove-cli" "$@"
+fi
+cd -- "$scripts/.."
+case "${1:-start}" in
+  status)
+    curl --max-time 3 -fsS http://127.0.0.1:19527/health
+    printf '\n'
+    exec node scripts/rove-hooks.mjs status
+    ;;
+  hooks) shift; exec node scripts/rove-hooks.mjs "$@" ;;
+  start) if (( $# )); then shift; fi ;;
+  --emulator|--no-push) ;;
+  *) echo 'rove-desktop [start [--emulator] [--no-push]|status|hooks install|hooks remove|cli claude|cli grok|cli codex]' >&2; exit 2 ;;
+esac
+exec node scripts/run-emulator.mjs --desktop "$@"

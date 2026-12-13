@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rove 服务端测试</title>
+  <link rel="stylesheet" href="/debug/style.css">
+  <script src="/debug/app.js" defer></script>
+</head>
+<body>
+  <header><strong>ROVE / 服务端测试</strong><span id="connection" role="status">未连接</span></header>
+  <p class="notice">连接真实服务端 API。demo 会话为测试夹具；queued 仅表示已持久化，当前没有原生 Agent 执行或系统推送。</p>
+  <form id="connect-form">
+    <label>服务端 Token <input id="token" type="password" autocomplete="off" required minlength="16" maxlength="1024"></label>
+    <button id="connect" type="submit">连接</button>
+    <button id="disconnect" type="button" disabled>断开</button>
+    <button id="refresh" type="button" disabled>刷新会话</button>
+  </form>
+  <p id="error" role="alert"></p>
+  <main>
+    <section>
+      <h1>会话</h1>
+      <select id="sessions" aria-label="选择会话" disabled><option value="">连接后加载</option></select>
+      <pre id="identity">尚未读取服务端状态</pre>
+      <h2>待处理请求</h2>
+      <pre id="request">无</pre>
+      <label id="answer-label" hidden>回答 <textarea id="answer" rows="3" maxlength="8192"></textarea></label>
+      <label>Command ID <input id="command-id" maxlength="128"></label>
+      <div class="actions">
+        <button id="new-id" type="button">新 ID</button>
+        <button id="approve" type="button" disabled>批准</button>
+        <button id="reject" type="button" disabled>拒绝</button>
+        <button id="send-answer" type="button" disabled>回答</button>
+        <button id="retry" type="button" disabled>重试上次提交</button>
+      </div>
+      <pre id="receipt" aria-live="polite">尚未提交决定</pre>
+    </section>
+    <section>
+      <h2>输出窗口 <small>最近 64 KiB</small></h2>
+      <pre id="output" class="output"></pre>
+      <h2>协议事件 <small>最近 64 条 / 256 KiB</small></h2>
+      <pre id="events" class="events"></pre>
+    </section>
+  </main>
+</body>
+</html>

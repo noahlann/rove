@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ttf binary
+*.woff2 binary
+*.jpg binary
+*.png binary
+*.jar binary
+apps/web/vendor/** linguist-vendored
+apps/mobile/web/font-fallback/** linguist-vendored

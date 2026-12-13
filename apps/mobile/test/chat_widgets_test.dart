@@ -1,0 +1,1754 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:rove/core/controller.dart';
+import 'package:rove/core/projection.dart';
+import 'package:rove/core/transport.dart';
+import 'package:rove/domain/view_models.dart';
+import 'package:rove/design/theme.dart';
+import 'package:rove/features/live/rich_content.dart';
+import 'package:rove/features/live/task_page.dart';
+import 'package:rove/features/live/transcript.dart';
+import 'package:rove/features/live/home.dart';
+import 'package:rove/features/live/terminal_page.dart';
+import 'package:rove/features/live/new_session.dart';
+import 'package:rove/features/live/file_preview.dart';
+
+class _Core implements Projection {
+  @override
+  Future<Json> apply(Json frame) async => {
+    'runtime_epoch': 'epoch',
+    'history_generation': 'g',
+  };
+  @override
+  Future<void> close() async {}
+}
+
+class _Transport extends RoveTransport {
+  _Transport() : super('http://127.0.0.1:4786', 'fixture-token-123456');
+  final completion = Completer<Json>();
+  final submitted = <Json>[];
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) {
+    submitted.add(body!);
+    return completion.future;
+  }
+}
+
+class _Notices extends _Transport {
+  final page = Completer<Json>();
+  String? path;
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) {
+    this.path = path;
+    return page.future;
+  }
+}
+
+class _ImageTransport extends _Transport {
+  String? lastRawPath;
+  final image = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==',
+  );
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) async {
+    if (path.endsWith('/uploads')) return {'id': 'image', 'received': 0};
+    if (path.contains('/chunks'))
+      return {'state': 'ready', 'received': image.length};
+    submitted.add(body!);
+    return {'status': 'native_accepted'};
+  }
+
+  @override
+  Future<Uint8List> raw(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+    int limit = 10 * 1024 * 1024,
+  }) async {
+    lastRawPath = path;
+    return image;
+  }
+}
+
+RoveController controller(_Transport transport) =>
+    RoveController(transport, _Core())
+      ..identity = {'control': true, 'machine_id': 'machine'}
+      ..selected = 'thread'
+      ..connected = true
+      ..task = {
+        'id': 'thread',
+        'runtime_epoch': 'epoch',
+        'history_generation': 'g',
+        'title': 'Fixture',
+        'model': 'model',
+        'status': 'idle',
+        'requests': [],
+        'workspace': {'name': 'Fixture'},
+      };
+
+class _Terminals extends _Transport {
+  int observations = 0;
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) async {
+    if (body != null) {
+      submitted.add(body);
+      throw const ApiFailure('fixture unavailable');
+    }
+    if (path == '/v1/terminals') {
+      return {
+        'profiles': [
+          for (final id in ['claude', 'grok'])
+            {
+              'id': id,
+              'installed': true,
+              'resume': true,
+              'background_attach': id == 'claude',
+            },
+        ],
+      };
+    }
+    expect(path, '/v1/observations');
+    observations++;
+    return {
+      'items': [
+        {'provider': 'claude', 'native_session_id': 'invalid'},
+        {
+          'provider': 'claude',
+          'native_session_id': '12345678-1234-1234-1234-123456789012',
+          'kind': 'session_start',
+        },
+        {
+          'provider': 'grok',
+          'native_session_id': '87654321-1234-1234-1234-123456789012',
+          'kind': 'session_end',
+        },
+      ],
+    };
+  }
+}
+
+void main() {
+  testWidgets(
+    'steady chat: expanding a tool and a later command preserve its location',
+    (tester) async {
+      final c = controller(_Transport());
+      addTearDown(c.dispose);
+      void add(Json item) {
+        c.itemIds.add(item['id']);
+        c.items[item['id']] = ValueNotifier<Json>(item);
+      }
+
+      add({'id': 'intro', 'kind': 'assistant', 'text': 'intro\n' * 10});
+      add({
+        'id': 'file',
+        'kind': 'file',
+        'status': 'completed',
+        'changes': [
+          {'path': 'test.dart', 'kind': 'update', 'diff': '+value\n' * 110},
+        ],
+      });
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      await tester.pumpAndSettle();
+      final row = find.text('文件修改');
+      final before = tester.getTopLeft(row).dy;
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(row).dy, closeTo(before, .5));
+      add({
+        'id': 'next',
+        'kind': 'command',
+        'status': 'running',
+        'command': 'pwd',
+      });
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      expect(find.byType(DiffBlock), findsOneWidget);
+      expect(tester.getTopLeft(row).dy, closeTo(before, .5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  Future<(RoveController, ScrollController)> chat(
+    WidgetTester tester, {
+    int count = 24,
+    String Function(int index)? text,
+  }) async {
+    tester.view.physicalSize = const Size(376, 810);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetViewInsets();
+    });
+    final c = controller(_ImageTransport());
+    addTearDown(c.dispose);
+    for (int i = 0; i < count; i++) {
+      final id = 'row-$i';
+      c.itemIds.add(id);
+      c.items[id] = ValueNotifier<Json>({
+        'id': id,
+        'kind': 'assistant',
+        'text': text?.call(i) ?? id,
+        'status': 'running',
+      });
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: RoveTheme.build(Brightness.light),
+        home: TaskPage(controller: c),
+      ),
+    );
+    await tester.pump();
+    final scroll = tester.widget<Transcript>(find.byType(Transcript)).scroll!;
+    expect(scroll.position.extentAfter, lessThan(.5));
+    return (c, scroll);
+  }
+
+  testWidgets(
+    'steady chat: opening a long question keeps the tapped heading still',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      final payload = jsonEncode([
+        {
+          'question': 'question\n' * 22,
+          'answer': 'answer',
+          'questionItemId': '["request_user_input_async","call_fixture",0]',
+        },
+      ]);
+      c.items['row-22']!.value = {
+        'kind': 'user',
+        'text':
+            '<send_user_message_question_reply>$payload</send_user_message_question_reply>',
+      };
+      await tester.pump();
+      final heading = find.text('你的回答');
+      final top = tester.getTopLeft(heading).dy;
+      await tester.tap(heading);
+      await tester.pump();
+      expect(tester.getTopLeft(heading).dy, closeTo(top, .5));
+      expect(scroll.position.extentAfter, greaterThan(100));
+      await tester.tap(heading);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(heading).dy, closeTo(top, .5));
+      expect(find.text('最新输出'), findsNothing);
+      c.items['row-23']!.value = {'kind': 'assistant', 'text': 'more\n' * 10};
+      c.outputRevision.value++;
+      await tester.pump();
+      expect(scroll.position.extentAfter, lessThan(.5));
+      expect(find.text('最新输出'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'steady chat: a mixed-height window opens at the actual last row',
+    (tester) async {
+      final (c, scroll) = await chat(
+        tester,
+        count: 128,
+        text: (i) => i < 20 || i == 127 ? 'row-$i' : 'line\n' * (i ~/ 8),
+      );
+      expect(find.text('row-127').hitTestable(), findsOneWidget);
+      scroll.jumpTo(scroll.offset - 420);
+      await tester.pump();
+      final offset = scroll.offset;
+      c.items['row-127']!.value = {
+        'kind': 'assistant',
+        'status': 'completed',
+        'text': '# Heading\n\n```dart\n${'print(1);\n' * 80}```',
+      };
+      c.outputRevision.value++;
+      await tester.pump();
+      expect(scroll.offset, closeTo(offset, .5));
+      await tester.tap(find.text('最新输出'));
+      await tester.pump();
+      expect(scroll.position.extentAfter, lessThan(.5));
+      expect(find.byType(CodeBlock), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'steady chat: an image above the reader loads without moving the next row',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      scroll.jumpTo(520);
+      await tester.pump();
+      final first = c.itemIds.firstWhere((id) {
+        final target = find.text(id);
+        return target.evaluate().isNotEmpty &&
+            tester.getTopLeft(target).dy > 150;
+      });
+      final prior = c.itemIds[c.itemIds.indexOf(first) - 2];
+      final before = tester.getTopLeft(find.text(first)).dy;
+      c.items[prior]!.value = {
+        'kind': 'assistant',
+        'status': 'completed',
+        'text': '![preview](/image.png)',
+      };
+      await tester.pump();
+      expect(tester.getTopLeft(find.text(first)).dy, closeTo(before, .5));
+      await tester.pumpAndSettle();
+      expect(
+        (c.transport as _ImageTransport).lastRawPath,
+        contains('image.png'),
+      );
+      expect(find.byType(AuthImage, skipOffstage: false), findsOneWidget);
+      expect(tester.getTopLeft(find.text(first)).dy, closeTo(before, .5));
+    },
+  );
+
+  testWidgets(
+    'steady chat: nearby reader is not pulled into streaming tail or receipt',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      final position = scroll.position;
+      scroll.jumpTo(position.maxScrollExtent - 54);
+      await tester.pump();
+      final reading = position.pixels;
+      final top = tester.getTopLeft(find.text('row-21')).dy;
+      for (int i = 0; i < 8; i++) {
+        c.items['row-23']!.value = {
+          'id': 'row-23',
+          'kind': 'assistant',
+          'status': 'running',
+          'text': 'token\n' * (i + 2),
+        };
+        c.outputRevision.value++;
+        c.leaveNotification();
+        await tester.pump(const Duration(milliseconds: 33));
+        expect(position.pixels, closeTo(reading, .5));
+      }
+      expect(find.text('最新输出'), findsOneWidget);
+      await c.command('messages', data: {'text': 'test'});
+      await tester.pump();
+      expect(tester.getTopLeft(find.text('row-21')).dy, closeTo(top, .5));
+      await tester.pump(const Duration(seconds: 4));
+      expect(tester.getTopLeft(find.text('row-21')).dy, closeTo(top, .5));
+      await tester.tap(find.text('最新输出'));
+      await tester.pumpAndSettle();
+      expect(position.extentAfter, lessThan(.5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'steady chat: retain the visible row when earlier content grows and the head is trimmed',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      scroll.jumpTo(820);
+      await tester.pumpAndSettle();
+      final first = c.itemIds.firstWhere((id) {
+        final target = find.text(id);
+        return target.evaluate().isNotEmpty &&
+            tester.getTopLeft(target).dy > 200;
+      });
+      final prior = c.itemIds[c.itemIds.indexOf(first) - 2];
+      final before = tester.getTopLeft(find.text(first)).dy;
+      c.items[prior]!.value = {
+        'kind': 'assistant',
+        'status': 'running',
+        'text': 'loaded\n' * 5,
+      };
+      await tester.pump();
+      expect(tester.getTopLeft(find.text(first)).dy, closeTo(before, .5));
+      final removed = c.itemIds.removeAt(0);
+      c.items.remove(removed)!.dispose();
+      c.leaveNotification();
+      await tester.pump();
+      expect(tester.getTopLeft(find.text(first)).dy, closeTo(before, .5));
+      c.task!['runtime_epoch'] = 'after-reconnect';
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text(first)).dy, closeTo(before, .5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('steady chat: keyboard resizing follows only from the bottom', (
+    tester,
+  ) async {
+    final (c, scroll) = await chat(tester);
+    for (final height in [90.0, 220.0, 310.0, 180.0, 0.0]) {
+      tester.view.viewInsets = FakeViewPadding(bottom: height);
+      await tester.pump();
+      expect(scroll.position.extentAfter, lessThan(.5));
+    }
+    scroll.jumpTo(310);
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+    await tester.pump();
+    expect(scroll.offset, closeTo(310, .5));
+    c.items['row-23']!.value = {
+      'kind': 'assistant',
+      'text': 'new output\n' * 20,
+    };
+    c.outputRevision.value++;
+    await tester.pump();
+    expect(scroll.offset, closeTo(310, .5));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'steady chat: a hold during new output does not cause a delayed jump',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      final offset = scroll.offset;
+      final touch = await tester.startGesture(const Offset(120, 400));
+      await tester.pump();
+      void grow(int count) {
+        c.items['row-23']!.value = {
+          'kind': 'assistant',
+          'text': 'more\n' * count,
+        };
+        c.outputRevision.value++;
+      }
+
+      grow(8);
+      await tester.pump();
+      expect(scroll.offset, closeTo(offset, .5));
+      await touch.up();
+      await tester.pumpAndSettle();
+      grow(13);
+      await tester.pump();
+      expect(scroll.offset, closeTo(offset, .5));
+      expect(find.text('最新输出'), findsOneWidget);
+      await tester.tap(find.text('最新输出'));
+      await tester.pumpAndSettle();
+      expect(scroll.position.extentAfter, lessThan(.5));
+    },
+  );
+
+  testWidgets(
+    'steady chat: relayout above a drag does not move text under the finger',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      scroll.jumpTo(550);
+      await tester.pump();
+      final touch = await tester.startGesture(const Offset(120, 400));
+      await touch.moveBy(const Offset(0, 55));
+      await tester.pump();
+      final row = find.text('row-11');
+      final top = tester.getTopLeft(row).dy;
+      expect(top, greaterThan(180));
+      c.items['row-6']!.value = {
+        'kind': 'assistant',
+        'status': 'running',
+        'text': 'late text\n' * 4,
+      };
+      await tester.pump();
+      expect(tester.getTopLeft(row).dy, closeTo(top, .5));
+      await touch.moveBy(const Offset(0, 27));
+      await tester.pump();
+      expect(tester.getTopLeft(row).dy, closeTo(top + 27, .5));
+      await touch.up();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'steady chat: one drag interrupts pending follow and only bottom resumes it',
+    (tester) async {
+      final (c, scroll) = await chat(tester);
+      c.leaveNotification();
+      final touch = await tester.startGesture(const Offset(120, 385));
+      await touch.moveBy(const Offset(0, 63));
+      await tester.pump();
+      expect(scroll.position.extentAfter, greaterThan(5));
+      final offset = scroll.offset;
+      c.items['row-23']!.value = {'kind': 'assistant', 'text': 'tail\n' * 8};
+      c.outputRevision.value++;
+      await tester.pump();
+      expect(scroll.offset, closeTo(offset, .5));
+      await touch.moveBy(const Offset(0, 35));
+      await tester.pump();
+      expect(scroll.offset, lessThan(offset));
+      await touch.up();
+      await tester.pumpAndSettle();
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      c.items['row-23']!.value = {'kind': 'assistant', 'text': 'tail\n' * 22};
+      c.outputRevision.value++;
+      await tester.pump();
+      expect(scroll.position.extentAfter, lessThan(.5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'question replies show only the answer until the question is expanded',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(376, 810);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final c = controller(_Transport());
+      const answer = '仅运行单元测试';
+      const question = '测试范围\n本次需要运行哪些测试？';
+      final payload = jsonEncode([
+        {
+          'question': question,
+          'answer': answer,
+          'questionItemId': jsonEncode([
+            'request_user_input_async',
+            'call_fixture',
+            0,
+          ]),
+        },
+      ]);
+      final raw =
+          '<send_user_message_question_reply>\n$payload\n</send_user_message_question_reply>';
+      Widget bubble(String text, {bool content = true}) => MaterialApp(
+        home: Scaffold(
+          body: RichMessage(
+            controller: c,
+            item: {
+              'kind': 'user',
+              'text': text,
+              'status': 'completed',
+              if (content)
+                'content': [
+                  {'type': 'text', 'text': text},
+                ],
+            },
+          ),
+        ),
+      );
+      await tester.pumpWidget(bubble(raw));
+      expect(find.text(answer), findsOneWidget);
+      expect(find.text('你的回答'), findsOneWidget);
+      expect(find.text(question), findsNothing);
+      expect(find.textContaining('questionItemId'), findsNothing);
+      await tester.tap(find.text('你的回答'));
+      await tester.pumpAndSettle();
+      expect(find.text(question), findsOneWidget);
+      await tester.tap(find.text('你的回答'));
+      await tester.pumpAndSettle();
+      expect(find.text(question), findsNothing);
+      await tester.pumpWidget(bubble(raw, content: false));
+      expect(find.text(answer), findsOneWidget);
+      await tester.pumpWidget(bubble('示例：$raw'));
+      expect(find.text('示例：$raw'), findsOneWidget);
+      await tester.pumpWidget(
+        bubble(
+          '<send_user_message_question_reply>invalid</send_user_message_question_reply>',
+        ),
+      );
+      expect(find.textContaining('invalid'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets('only acknowledged operation status expires', (tester) async {
+    final c = controller(_ImageTransport());
+    await c.command('messages', data: {'text': 'test'});
+    expect(c.operationStatus, '原生端已接收');
+    await tester.pump(const Duration(seconds: 3));
+    expect(c.operationStatus, isNull);
+    c.dispose();
+    final pending = controller(
+      _Transport()..completion.complete({'status': 'uncertain'}),
+    );
+    await pending.command('messages', data: {'text': 'test'});
+    await tester.pump(const Duration(seconds: 4));
+    expect(pending.operationStatus, '原生端处理结果待确认');
+    pending.dispose();
+  });
+
+  test('current excludes historical, archived and disconnected rows', () {
+    expect(isCurrentSession({'status': 'idle', 'origin': 'existing'}), isTrue);
+    expect(isCurrentSession({'status': 'offline'}), isFalse);
+    expect(isCurrentSession({'status': 'idle', 'origin': 'history'}), isFalse);
+    expect(isCurrentSession({'status': 'archived'}), isFalse);
+    expect(
+      sessionTitle({
+        'title': '12345678-1234-1234-1234-123456789012',
+        'preview': '原始问题',
+      }),
+      '原始问题',
+    );
+  });
+
+  testWidgets(
+    'new session uses the selected terminal and registered workspace',
+    (tester) async {
+      final c = controller(_Terminals())
+        ..workbench = {
+          'workspaces': [
+            {'id': 'project', 'name': 'Repo', 'path': '/project'},
+          ],
+        };
+      addTearDown(c.dispose);
+      Json? choice;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => TextButton(
+                onPressed: () async {
+                  choice = await showModalBottomSheet<Json>(
+                    context: ctx,
+                    isScrollControlled: true,
+                    builder: (_) => NewSessionSheet(controller: c),
+                  );
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Grok'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('启动 Grok 终端'));
+      await tester.pumpAndSettle();
+      expect(choice?['workspace_id'], 'project');
+      expect(choice?['profile'], 'grok');
+      expect(choice?.containsKey('model'), isFalse);
+    },
+  );
+
+  testWidgets(
+    'answer sheet reads a fixed turn with markdown and highlighted code',
+    (tester) async {
+      final c = controller(_Transport());
+      addTearDown(c.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AnswerPage(
+            controller: c,
+            detail: {
+              'task_id': 'another-thread',
+              'result_title': '更早的结果',
+              'answer': '**Test**\n\n~~~ts\nconst n = 20;\n~~~',
+            },
+          ),
+        ),
+      );
+      expect(find.text('更早的结果'), findsOneWidget);
+      expect(find.byType(MarkdownBody), findsOneWidget);
+      expect(find.byType(CodeBlock), findsOneWidget);
+      expect(codeLanguage('TS'), 'typescript');
+      expect(codeLanguage('ets'), 'typescript');
+      expect(
+        imageSource(Uri.parse('a%20b.png'), 'docs/help.md'),
+        'docs/a b.png',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'preview requests an authenticated read without exporting a file',
+    (tester) async {
+      final transport = _Notices();
+      final c = controller(transport);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FilePreview(
+            controller: c,
+            taskId: 'thread',
+            path: 'Cargo.toml',
+          ),
+        ),
+      );
+      expect(transport.path, '/v1/tasks/thread/preview?path=Cargo.toml');
+      transport.page.complete({'text': '[package]\nname = "test"'});
+      await tester.pumpAndSettle();
+      expect(find.byType(CodeBlock), findsOneWidget);
+      expect(find.byTooltip('下载'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('adjacent tools collapse and retain failures in the summary', (
+    tester,
+  ) async {
+    final c = controller(_Transport());
+    addTearDown(c.dispose);
+    for (final id in ['a', 'b', 'c']) {
+      c.itemIds.add(id);
+      c.items[id] = ValueNotifier<Json>({
+        'id': id,
+        'kind': id == 'c' ? 'assistant' : 'command',
+        'command': 'echo $id',
+        'status': 'completed',
+        'exit_code': id == 'b' ? 1 : 0,
+      });
+    }
+    final rows = messageRows(c);
+    expect(rows.length, 2);
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessageRow(c, rows.first))),
+    );
+    expect(find.textContaining('1 项失败'), findsOneWidget);
+    expect(find.text('echo a'), findsNothing);
+    await tester.tap(find.textContaining('1 项失败'));
+    await tester.pumpAndSettle();
+    expect(find.text('echo a'), findsOneWidget);
+  });
+  testWidgets(
+    'recent terminal activity requires explicit launch, retries use one id',
+    (tester) async {
+      final transport = _Terminals();
+      final c = controller(transport)
+        ..workbench = {
+          'workspaces': [
+            {'id': 'w', 'name': 'fixture'},
+          ],
+        };
+      addTearDown(c.dispose);
+      await tester.pumpWidget(MaterialApp(home: TerminalPage(controller: c)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('最近的助手会话'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('invalid'), findsNothing);
+      await tester.tap(find.text('Claude Code · 12345678'));
+      await tester.pumpAndSettle();
+      expect(find.text('接入后台'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Grok · 87654321'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted, isEmpty);
+      for (var i = 0; i < 2; i++) {
+        await tester.tap(find.text('恢复历史'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('fixture unavailable'), findsOneWidget);
+      }
+      expect(transport.submitted.length, 2);
+      expect(transport.submitted.first, transport.submitted.last);
+      expect(transport.submitted.first['native_action'], 'resume');
+      expect(
+        transport.submitted.first['session_id'],
+        '87654321-1234-1234-1234-123456789012',
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('read-only terminal never offers an engine launch', (
+    tester,
+  ) async {
+    final transport = _Terminals();
+    final c = controller(transport)..identity = {'control': false};
+    addTearDown(c.dispose);
+    await tester.pumpWidget(MaterialApp(home: TerminalPage(controller: c)));
+    await tester.pumpAndSettle();
+    expect(transport.observations, 0);
+    expect(find.text('启动或接回'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+  test(
+    'paging deduplicates records and cannot undo reads or closed notices',
+    () async {
+      final t = _Notices(), c = controller(t);
+      c.unreadCount = 2;
+      c.noticeCursor = '55|id:1';
+      c.notifications.add({
+        'id': 'id:1',
+        'created_at_ms': 55,
+        'status': 'resolved',
+      });
+      final fetching = c.loadNotices(more: true);
+      expect(Uri.parse(t.path!).queryParameters['cursor'], '55|id:1');
+      c.noticeRead('id:1');
+      t.page.complete({
+        'items': [
+          {'id': 'id:1', 'created_at_ms': 55, 'status': 'open'},
+          {'id': 'id:2', 'created_at_ms': 53, 'status': 'open'},
+        ],
+        'unread_count': 2,
+      });
+      await fetching;
+      expect(c.notifications, hasLength(2));
+      expect(c.notifications.first['status'], 'resolved');
+      expect(c.notifications.first['read_at_ms'], isNotNull);
+      c.noticeRead('id:1');
+      expect(c.unreadCount, 1);
+      expect(c.noticeCursor, isNull);
+      c.dispose();
+    },
+  );
+
+  testWidgets('a decision on another device removes native prompt actions', (
+    tester,
+  ) async {
+    final c = controller(_Transport());
+    c.notifications.add({'id': 'permission:fixture', 'status': 'open'});
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: NativePermissionDialog(
+            controller: c,
+            path: '/v1/permissions/permission%3Afixture',
+            current: {
+              'provider': 'claude',
+              'tool': 'Read',
+              'input': {},
+              'session_id': 'fixture',
+              'cwd': '/tmp',
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.text('仅允许本次'), findsOneWidget);
+    c.notifications.first['status'] = 'resolved';
+    c.noticeRead('permission:fixture');
+    await tester.pump();
+    expect(find.text('仅允许本次'), findsNothing);
+    expect(find.text('拒绝'), findsNothing);
+    expect(find.textContaining('已在其他设备处理'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
+  testWidgets('a native prompt expires while its dialog stays open', (
+    tester,
+  ) async {
+    final c = controller(_Transport());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: NativePermissionDialog(
+            controller: c,
+            path: '/v1/permissions/example',
+            current: {
+              'provider': 'claude',
+              'tool': 'Read',
+              'input': {},
+              'session_id': 'fixture',
+              'cwd': '/tmp',
+              'expires_at_ms': DateTime.now().millisecondsSinceEpoch + 1000,
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('审批已到期'), findsOneWidget);
+    expect(find.text('仅允许本次'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+  test(
+    'notice focuses only its current request and fences history, turn and resolution',
+    () {
+      final c = controller(_Transport());
+      c.task!['requests'] = [
+        {'id': 'other', 'status': 'open', 'turn_id': 'turn'},
+        {'id': 'request', 'status': 'open', 'turn_id': 'turn'},
+      ];
+      final notice = {
+        'task_id': 'thread',
+        'request_id': 'request',
+        'status': 'open',
+        'runtime_epoch': 'epoch',
+        'history_generation': 'g',
+        'turn_id': 'turn',
+      };
+      c.launch = c.linkFor(notice);
+      expect(c.visibleRequests.single['id'], 'request');
+      for (final change in [
+        {'turn_id': 'old'},
+        {'history_generation': 'previous'},
+        {'status': 'resolved'},
+      ]) {
+        c.launch = c.linkFor({...notice, ...change});
+        expect(c.visibleRequests, isEmpty);
+      }
+      c.leaveNotification();
+      expect(c.visibleRequests, hasLength(2));
+      c.dispose();
+    },
+  );
+  for (final grouped in [false, true]) {
+    testWidgets(
+      'tool bar pins in the chat viewport and closes in place (grouped: $grouped)',
+      (tester) async {
+        final c = controller(_Transport());
+        final scroll = ScrollController();
+        addTearDown(c.dispose);
+        addTearDown(scroll.dispose);
+        void add(Json item) {
+          c.items[item['id']] = ValueNotifier<Json>(item);
+          c.itemIds.add(item['id']);
+        }
+
+        add({'id': 'start', 'kind': 'user', 'text': 'start'});
+        if (grouped)
+          add({
+            'id': 'step',
+            'kind': 'command',
+            'command': 'pwd',
+            'status': 'completed',
+          });
+        add({
+          'id': 'edit',
+          'kind': 'file',
+          'status': 'completed',
+          'changes': [
+            {
+              'path': 'test.dart',
+              'kind': 'update',
+              'diff': List.generate(
+                220,
+                (i) => '+final value = $i;',
+              ).join('\n'),
+            },
+          ],
+        });
+        add({'id': 'end', 'kind': 'assistant', 'text': 'next\n' * 45});
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                height: 390,
+                width: 376,
+                child: Transcript(controller: c, scroll: scroll),
+              ),
+            ),
+          ),
+        );
+        if (grouped) {
+          await tester.tap(find.textContaining('执行记录'));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text('文件修改'));
+        await tester.pumpAndSettle();
+        expect(find.byType(BottomSheet), findsNothing);
+        expect(find.byType(DiffBlock), findsOneWidget);
+        scroll.jumpTo(300);
+        await tester.pumpAndSettle();
+        final pinned = tester.getTopLeft(find.text('文件修改')).dy;
+        expect(pinned, inInclusiveRange(0, 110));
+        if (grouped)
+          expect(
+            pinned,
+            greaterThan(tester.getBottomLeft(find.textContaining('执行记录')).dy),
+          );
+        scroll.jumpTo(410);
+        await tester.pumpAndSettle();
+        expect(tester.getTopLeft(find.text('文件修改')).dy, closeTo(pinned, 1));
+        await tester.tap(find.text('文件修改'));
+        await tester.pumpAndSettle();
+        expect(find.byType(DiffBlock), findsNothing);
+        expect(find.text('文件修改').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+  testWidgets('long diff keeps a dismiss action above the last line', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final c = controller(_Transport());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: RoveTheme.build(Brightness.light),
+        home: Scaffold(
+          body: RichMessage(
+            controller: c,
+            item: {
+              'id': 'patch',
+              'kind': 'file',
+              'status': 'completed',
+              'changes': [
+                {
+                  'path': 'fixture.js',
+                  'kind': 'update',
+                  'diff': List.generate(
+                    160,
+                    (i) => '+final x = $i;',
+                  ).join('\n'),
+                },
+              ],
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(DiffBlock), findsNothing);
+    await tester.tap(find.text('文件修改'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DiffBlock), findsOneWidget);
+    final close = find.byTooltip('收起详情');
+    final top = tester.getTopLeft(close);
+    final list = tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(DiffBlock),
+            matching: find.byType(Scrollable),
+          )
+          .last,
+    );
+    expect(list.position.maxScrollExtent, greaterThan(0));
+    list.position.jumpTo(list.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(close), top);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(DiffBlock), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+    semantics.dispose();
+  });
+
+  test('local links resolve against a document, never a remote host', () {
+    expect(localLink('file:///project/a%20b.dart:9:1'), '/project/a b.dart');
+    expect(localLink('sandbox:/project/result.png'), '/project/result.png');
+    expect(localLink('../asset.png#L5', path: 'docs/page.md'), 'asset.png');
+    expect(localLink('https://example.org/test'), isNull);
+    expect(localLink('//host/images'), isNull);
+    expect(localLink('file://outside/path'), isNull);
+    expect(localLink('../outside'), isNull);
+  });
+
+  test('only a matching visible terminal consumes a finished hook', () {
+    final c = controller(_Transport())..viewingTerminal = () => 'pane';
+    const n = {'kind': 'hook_turn_stopped', 'terminal_id': 'pane'};
+    expect(c.viewingResult(n), isTrue);
+    expect(c.viewingResult({...n, 'terminal_id': 'other'}), isFalse);
+    expect(
+      c.viewingResult({...n, 'kind': 'hook_permission_requested'}),
+      isFalse,
+    );
+    c.dispose();
+  });
+
+  testWidgets(
+    'sandbox Markdown image uses the original task and decoded path',
+    (tester) async {
+      final transport = _ImageTransport();
+      final c = controller(transport);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => markdownContent(
+                ctx,
+                c,
+                'source-thread',
+                '![result](sandbox:/mnt/data/demo/test%20image.png)',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final request = Uri.parse(transport.lastRawPath!);
+      expect(request.path, '/v1/tasks/source-thread/media');
+      expect(request.queryParameters['path'], '/mnt/data/demo/test image.png');
+      expect(find.byType(Image), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets('Markdown image link opens the original task preview', (
+    tester,
+  ) async {
+    final c = controller(_ImageTransport());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => markdownContent(
+              ctx,
+              c,
+              'source-thread',
+              '[查看图片](/project/docs/a.jpg#L1)',
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('查看图片', findRichText: true).first);
+    await tester.pumpAndSettle();
+    final preview = tester.widget<FilePreview>(find.byType(FilePreview));
+    expect(preview.taskId, 'source-thread');
+    expect(preview.path, '/project/docs/a.jpg');
+    expect(find.byType(AuthImage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
+  test(
+    'all-read keeps a result received while the request was in flight',
+    () async {
+      final transport = _Notices();
+      final c = controller(transport)..unreadCount = 70;
+      c.notifications.add({'id': 'old'});
+      final read = c.markAllRead();
+      expect(transport.path, '/v1/notifications/read-all');
+      c.notifications.insert(0, {'id': 'new'});
+      transport.page.complete({'count': 70});
+      await read;
+      expect(c.unreadCount, 1);
+      expect(c.notifications.last['read_at_ms'], isNotNull);
+      expect(c.notifications.first['read_at_ms'], isNull);
+      c.dispose();
+    },
+  );
+
+  testWidgets(
+    'running session shortcuts, foreground read scope and settings follow the desktop',
+    (tester) async {
+      final transport = _Transport()
+        ..completion.complete({'status': 'native_accepted'});
+      final c = controller(transport);
+      c.task!.addAll({
+        'status': 'running',
+        'turn_id': 'active',
+        'effort': 'medium',
+        'collaboration_mode': 'plan',
+      });
+      c.workbench = {
+        'capabilities': {
+          'thread_settings': true,
+          'goals': true,
+          'plan_mode': true,
+          'steer': true,
+        },
+      };
+      c.catalog = {
+        'models': [
+          {'id': 'model'},
+          {
+            'id': 'other',
+            'efforts': [
+              {'reasoningEffort': 'high'},
+            ],
+          },
+        ],
+      };
+      final event = {
+        'kind': 'completed',
+        'status': 'completed',
+        'runtime_epoch': 'epoch',
+        'task_id': 'thread',
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: RoveTheme.build(Brightness.light),
+          home: TaskPage(controller: c),
+        ),
+      );
+      await tester.pumpAndSettle();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(c.viewingResult(event), isTrue);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      expect(c.viewingResult(event), isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(c.viewingResult({...event, 'runtime_epoch': 'older'}), isFalse);
+      expect(
+        c.viewingResult({...event, 'kind': 'attention', 'status': 'open'}),
+        isFalse,
+      );
+      await tester.enterText(find.byType(TextField), '/mo');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('/model'));
+      await tester.pumpAndSettle();
+      expect(c.viewingResult(event), isFalse);
+      expect(find.text('执行中 · 更改从下一回合生效'), findsOneWidget);
+      c.task!.addAll({'model': 'other', 'effort': 'high'});
+      c.noticeRead('refresh');
+      await tester.pumpAndSettle();
+      expect(find.text('high'), findsOneWidget);
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '/default');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted.single['collaboration_mode'], 'default');
+      expect(transport.submitted.single.containsKey('input'), isFalse);
+      await tester.tap(find.byTooltip('会话模式'));
+      await tester.pumpAndSettle();
+      expect(find.text('Goal · 会话目标'), findsOneWidget);
+      expect(find.text('沿用当前模式'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      expect(c.viewingResult(event), isFalse);
+      c.dispose();
+    },
+  );
+
+  test(
+    'clear history retains active requests and in-flight arrivals',
+    () async {
+      final t = _Notices(), c = controller(t);
+      addTearDown(c.dispose);
+      c.notifications.addAll([
+        {'id': 'old', 'status': 'completed', 'created_at_ms': 14},
+        {
+          'id': 'pending',
+          'kind': 'native_permission',
+          'status': 'open',
+          'created_at_ms': 13,
+        },
+      ]);
+      final clear = c.clearNotices('all', through: 14);
+      expect(t.path, '/v1/notifications/clear');
+      c.notifications.insert(0, {
+        'id': 'new',
+        'status': 'completed',
+        'created_at_ms': 15,
+      });
+      t.page.complete({'count': 1, 'unread_count': 2});
+      expect(await clear, 1);
+      expect(c.notifications.map((n) => n['id']), ['new', 'pending']);
+      expect(c.unreadCount, 2);
+    },
+  );
+
+  testWidgets('Plan and model settings reach the next message', (tester) async {
+    final transport = _Transport()
+      ..completion.complete({'status': 'native_accepted'});
+    final c = controller(transport);
+    c.workbench = {
+      'capabilities': {'plan_mode': true},
+    };
+    c.catalog = {
+      'models': [
+        {
+          'id': 'alternate',
+          'name': 'Alternate model',
+          'efforts': [
+            {'reasoningEffort': 'high'},
+          ],
+        },
+      ],
+    };
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: RoveTheme.build(Brightness.light),
+        home: TaskPage(controller: c),
+      ),
+    );
+    await tester.tap(find.byTooltip('会话模式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Plan 规划').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('模型与推理设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('模型'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Alternate model').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('推理强度'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('high').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'make a plan');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(transport.submitted.single['collaboration_mode'], 'plan');
+    expect(transport.submitted.single['model'], 'alternate');
+    expect(transport.submitted.single['effort'], 'high');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
+  testWidgets(
+    'mobile composer and model sheet preserve a draft at 200 percent text',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      final c = controller(_Transport());
+      c.catalog = {
+        'models': [
+          {
+            'id': 'model',
+            'name': 'Test model',
+            'efforts': [
+              {'reasoningEffort': 'high'},
+            ],
+          },
+        ],
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: RoveTheme.build(Brightness.light),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: TaskPage(controller: c),
+        ),
+      );
+      final editor = find.byWidgetPredicate(
+        (widget) => widget is TextField && widget.focusNode != null,
+      );
+      await tester.enterText(editor, 'keep this draft');
+      await tester.tap(find.byTooltip('模型与推理设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('模型与推理'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(editor).controller!.text,
+        'keep this draft',
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets(
+    'image insertion restores the composer and preserves ordered text',
+    (tester) async {
+      final transport = _ImageTransport();
+      final c = controller(transport);
+      const channel = MethodChannel('com.lan.rove/platform');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        expect(call.method, 'pickAttachments');
+        expect(call.arguments['limit'], 4);
+        if (call.arguments['photosOnly'] == false) return [];
+        expect(call.arguments['photosOnly'], true);
+        return [
+          {'name': 'red.png', 'bytes': transport.image, 'mime': 'image/png'},
+        ];
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      final editor = find.byWidgetPredicate(
+        (widget) => widget is TextField && widget.focusNode != null,
+      );
+      await tester.enterText(editor, 'before');
+      await tester.tap(find.byTooltip('选择文件'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(editor).controller!.text, 'before');
+      await tester.tap(find.byTooltip('选择图片'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(editor).focusNode!.hasFocus, isTrue);
+      await tester.enterText(editor, 'after');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted.single['input'], [
+        {'type': 'text', 'text': 'before'},
+        {'type': 'image', 'file_id': 'image'},
+        {'type': 'text', 'text': 'after'},
+      ]);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets('a late acknowledgement preserves newly edited draft', (
+    tester,
+  ) async {
+    final transport = _Transport();
+    final live = controller(transport);
+    await tester.pumpWidget(MaterialApp(home: TaskPage(controller: live)));
+    final editor = find.byType(TextField);
+    await tester.enterText(editor, 'first message');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(transport.submitted.single['input'], [
+      {'type': 'text', 'text': 'first message'},
+    ]);
+    await tester.enterText(editor, 'new draft while waiting');
+    transport.completion.complete({'status': 'native_accepted'});
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(editor).controller!.text,
+      'new draft while waiting',
+    );
+    await tester.pumpWidget(const SizedBox());
+    expect(live.drafts['thread']!.last['text'], 'new draft while waiting');
+    live.dispose();
+  });
+
+  testWidgets(
+    'source rows retain syntax, patch line numbers and a bounded viewport',
+    (tester) async {
+      final text = [
+        'diff --git a/main.dart b/main.dart',
+        '--- a/main.dart',
+        '+++ b/main.dart',
+        '@@ -8,1 +9,3000 @@',
+        '-final old = 0;',
+        for (int i = 0; i < 3000; i++) '+final value = $i;',
+      ].join('\n');
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: DiffBlock(text))),
+      );
+      await tester.pumpAndSettle();
+      final rows = find.byWidgetPredicate(
+        (w) => w is Text && w.textSpan != null,
+      );
+      expect(rows.evaluate().length, lessThan(30));
+      expect(find.text('+3000'), findsOneWidget);
+      expect(find.text('-1'), findsOneWidget);
+      final line = tester
+          .widgetList<Text>(rows)
+          .firstWhere(
+            (w) => w.textSpan!.toPlainText().contains('+final value = 0;'),
+          );
+      expect(line.textSpan!.toPlainText(), matches(RegExp(r'9\s+\+final')));
+      bool colored(InlineSpan span) =>
+          span is TextSpan &&
+          ((span.toPlainText() == 'final' && span.style?.color != null) ||
+              (span.children?.any(colored) ?? false));
+      expect(colored(line.textSpan!), isTrue);
+      final vertical = tester.state<ScrollableState>(
+        find.byType(Scrollable).last,
+      );
+      vertical.position.jumpTo(vertical.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widgetList<Text>(rows)
+            .any(
+              (w) => w.textSpan!.toPlainText().contains('+final value = 2999;'),
+            ),
+        isTrue,
+      );
+      expect(rows.evaluate().length, lessThan(30));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'git command output and untagged Markdown patches use the diff view',
+    (tester) async {
+      final c = controller(_Transport());
+      addTearDown(c.dispose);
+      const diff = 'diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              children: [
+                RichMessage(
+                  controller: c,
+                  item: {
+                    'kind': 'command',
+                    'command': 'git diff',
+                    'status': 'completed',
+                    'text': diff,
+                  },
+                ),
+                RichMessage(
+                  controller: c,
+                  item: {
+                    'kind': 'assistant',
+                    'status': 'completed',
+                    'text': '```\n$diff\n```',
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('git diff'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DiffBlock), findsNWidgets(2));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('completed Markdown is reused across unrelated rebuilds', (
+    tester,
+  ) async {
+    final c = controller(_Transport());
+    late StateSetter rebuild;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, update) {
+            rebuild = update;
+            return Scaffold(
+              body: RichMessage(
+                controller: c,
+                item: {
+                  'id': 'reply',
+                  'kind': 'assistant',
+                  'status': 'completed',
+                  'text': '**bold**\n\n```diff\n-old\n+new\n```',
+                  'content': [],
+                  'changes': [],
+                },
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    final before = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    rebuild(() {});
+    await tester.pump();
+    expect(
+      identical(before, tester.widget<MarkdownBody>(find.byType(MarkdownBody))),
+      isTrue,
+    );
+    expect(find.byType(DiffBlock), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
+  testWidgets('pending requests fit above the mobile keyboard at large text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final c = controller(_Transport());
+    c.task!['requests'] = [
+      {
+        'id': 'request',
+        'kind': 'question',
+        'status': 'open',
+        'reason': 'Choose an option',
+        'questions': [
+          {
+            'id': 'q',
+            'question': 'How should this proceed?',
+            'isOther': true,
+            'options': [],
+          },
+        ],
+      },
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(2),
+            viewInsets: const EdgeInsets.only(bottom: 300),
+          ),
+          child: child!,
+        ),
+        home: TaskPage(controller: c),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('需要你回答'), findsOneWidget);
+    await tester.tap(find.text('需要你回答'));
+    await tester.pumpAndSettle();
+    expect(tester.getBottomRight(find.text('提交回答')).dy, lessThan(544));
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '提交回答'))
+          .onPressed,
+      isNull,
+    );
+    await tester.enterText(find.byType(TextFormField), 'yes');
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '提交回答'))
+          .onPressed,
+      isNotNull,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
+  testWidgets(
+    'answer sheet submits the selected option without duplicate free text',
+    (tester) async {
+      final transport = _ImageTransport();
+      final c = controller(transport);
+      c.task!['requests'] = [
+        {
+          'kind': 'question',
+          'status': 'open',
+          'id': 'q1',
+          'questions': [
+            {
+              'id': 'a',
+              'question': 'Choose',
+              'isOther': true,
+              'options': [
+                {'label': 'Continue'},
+                {'label': 'Finish'},
+              ],
+            },
+          ],
+        },
+      ];
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      await tester.tap(find.text('需要你回答'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextFormField), findsNothing);
+      await tester.tap(find.text('其他回答'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), 'custom');
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextFormField), findsNothing);
+      await tester.tap(find.text('提交回答'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted.single['answers'], {
+        'a': {
+          'answers': ['Continue'],
+        },
+      });
+      expect(transport.submitted.single.containsKey('decision'), isFalse);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets(
+    'approval cannot cross a runtime boundary and permissions are scoped to this turn',
+    (tester) async {
+      final transport = _ImageTransport();
+      final c = controller(transport);
+      c.task!['requests'] = [
+        {
+          'kind': 'permissions',
+          'id': 'p',
+          'status': 'open',
+          'permissions': {'network': true},
+        },
+      ];
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      await tester.tap(find.text('允许本轮使用权限？'));
+      await tester.pumpAndSettle();
+      expect(find.text('仅允许本轮'), findsOneWidget);
+      expect(find.text('拒绝'), findsOneWidget);
+      c.task!['runtime_epoch'] = 'new';
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      expect(find.text('仅允许本轮'), findsNothing);
+      expect(find.text('请求已处理或已失效'), findsOneWidget);
+      expect(transport.submitted, isEmpty);
+      await tester.tap(find.byTooltip('收起请求'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('允许本轮使用权限？'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('拒绝'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted.single['decision'], 'reject');
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets(
+    'conversation header tracks usage and distinguishes missing data',
+    (tester) async {
+      final c = controller(_Transport());
+      c.task!['effort'] = 'high';
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      expect(find.text('model · high'), findsOneWidget);
+      await tester.tap(find.byTooltip('Token 用量'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前会话尚未上报用量'), findsOneWidget);
+      final counts = {
+        'inputTokens': 50,
+        'outputTokens': 10,
+        'cachedInputTokens': 20,
+        'reasoningOutputTokens': 7,
+        'totalTokens': 60,
+      };
+      c.task!['token_usage'] = {
+        'total': {...counts, 'totalTokens': 12345, 'inputTokens': 12335},
+        'last': counts,
+        'modelContextWindow': 4096,
+      };
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      expect(find.text('12.3K'), findsOneWidget);
+      expect(find.text('12345'), findsOneWidget);
+      expect(find.text('60'), findsOneWidget);
+      expect(find.textContaining('4096'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  test(
+    'a stale notification cannot turn an old request into a current approval',
+    () async {
+      final c = controller(_Transport());
+      c.launch = const RequestLink(
+        machineId: 'machine',
+        sessionId: 'thread',
+        runtimeEpoch: 'old',
+        requestId: 'expired',
+        revision: 1,
+      );
+      expect(c.launchMessage, contains('已结束或执行已变化'));
+      await expectLater(
+        c.openLaunch(
+          const RequestLink(
+            machineId: 'other',
+            sessionId: 'thread',
+            runtimeEpoch: 'epoch',
+            requestId: 'new',
+            revision: 1,
+          ),
+        ),
+        throwsStateError,
+      );
+      c.dispose();
+    },
+  );
+}

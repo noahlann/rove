@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  claude|codex|grok) agent=$1; shift ;;
+  *) echo 'Usage: rove-cli claude|grok|codex [CLI options]' >&2; exit 2 ;;
+esac
+binary=$(type -P "$agent") || { echo "$agent unavailable in PATH" >&2; exit 1; }
+unset ROVE_TOKEN
+if [[ -n "${TMUX:-}" ]]; then
+  exec "$binary" "$@"
+fi
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo 'Open an interactive WSL terminal first.' >&2
+  exit 1
+fi
+exec tmux new-session -s "rove-$agent-$$" -c "$PWD" -e "PATH=$PATH" -- /bin/sh -c 'exec "$0" "$@"' "$binary" "$@"

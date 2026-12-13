@@ -1,0 +1,45 @@
+name: rove
+description: HarmonyOS-first remote surface for computer CLI agents.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.9.2 <4.0.0'
+  flutter: '>=3.35.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.4
+  http: ^1.5.0
+  web_socket_channel: ^3.0.3
+  flutter_markdown_plus: 1.1.0
+  flutter_highlight: ^0.7.0
+  highlight: 0.7.0
+  xterm: ^4.0.0
+  web: ^1.1.1
+  markdown: ^7.3.0
+  cupertino_icons: ^1.0.8
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/rove.png
+    - assets/fonts/LICENSE
+    - assets/fonts/COPYRIGHT
+    - assets/fonts/DEJAVU-LICENSE
+    - assets/fonts/ROBOTO-LICENSE
+    - assets/fonts/NOTO-LICENSE
+  fonts:
+    - family: Roboto
+      fonts:
+        - asset: assets/fonts/Roboto-Regular.ttf
+    - family: RoveText
+      fonts:
+        - asset: assets/fonts/DejaVuSans.ttf
+    - family: RoveMono
+      fonts:
+        - asset: assets/fonts/DejaVuSansMono.ttf
+    - family: RoveCjk
+      fonts:
+        - asset: assets/fonts/DroidSansFallbackFull.ttf
