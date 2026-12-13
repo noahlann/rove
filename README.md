@@ -29,6 +29,8 @@ HarmonyOS 真机截图，使用隔离的示例数据。这里修的是搜索结�
 
 ## 快速开始
 
+从 [GitHub Releases](https://github.com/noahlann/rove/releases/latest) 下载对应架构的服务端和手机端。Linux / WSL 用户解压后进入目录，设置 `ROVE_WORKSPACE_ROOT`，直接运行 `scripts/rove-desktop start --no-push`。服务端包内含 Web 客户端，无需 Rust 或 Flutter。使用预编译包仍需 Node.js 22.12+ 和已配置的 Codex CLI。
+
 ### 1. 启动电脑端
 
 推荐 Linux 或 Windows + WSL 2。需要 Git、Rust（使用 rustup 读取仓库的工具链版本）、C 编译工具、Node.js 22.12+，以及已登录、可运行 `codex app-server` 的 Codex CLI。以下命令在 Linux 或 WSL 内执行。
@@ -78,8 +80,8 @@ scripts/rove-desktop cli claude
 
 | 平台 | 当前状态 |
 | --- | --- |
-| HarmonyOS NEXT | 已构建 ARM64 调试签名 HAP。在真机上验证过配对、会话、Diff、追加输出和图片横屏缩放。Push Kit 需使用自己的应用身份与服务账号。 |
-| Android | 已提供 Kotlin 宿主与 ARM64 构建脚本。**尚未构建验证 APK，未进行 Android 真机测试。** |
+| HarmonyOS NEXT | Release 提供 ARM64 真机和 x64 模拟器的未签名 HAP，安装前需自行签名。此前在真机调试签名版验证过配对、会话、Diff、追加输出和图片横屏缩放。Push Kit 需使用自己的应用身份与服务账号。 |
+| Android | ARM64 APK，Android 7.0 起。已完成 release 构建与签名校验，**未进行 Android 真机测试**。暂用手动连接。 |
 | iOS | **未提供 iOS 宿主，未进行 iOS 构建或真机测试。** |
 | Web | 电脑端内置轻量工作台。Flutter Web 需另行打包，入口为 `/client/`。 |
 | Windows | 通过 WSL 启动服务，可接收桌面通知；没有原生 Windows 执行后端。 |

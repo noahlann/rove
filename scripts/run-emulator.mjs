@@ -44,7 +44,8 @@ const devicePort=desktop?24867:port;
 const rule = 'tcp:' + devicePort;
 const destination = 'tcp:' + port;
 const data = resolve(process.env.ROVE_EMULATOR_DATA || resolve(root,'.rove/emulator'));
-const binary = resolve(process.env.ROVE_DAEMON || resolve(root,'target/debug/rove-daemon'));
+const packaged = resolve(root, 'rove-daemon');
+const binary = resolve(process.env.ROVE_DAEMON || (existsSync(packaged) ? packaged : resolve(root,'target/debug/rove-daemon')));
 if (!existsSync(binary)) throw new Error('Run cargo build --locked -p rove-daemon first');
 if (emulator && !hdc('list','targets','-v').split('\n').some(s=>s.startsWith(target+'\t') && s.includes('Connected')))
   throw new Error('Start RovePhone in DevEco Device Manager first');

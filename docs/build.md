@@ -57,18 +57,20 @@ scripts/rove-desktop start
 
 ## Android
 
-**该流程尚未实际生成 APK，也未做 Android 真机测试。** 现有宿主为 Kotlin，最低 API 23，脚本只构建 ARM64。使用官方 Flutter 3.35.7（不是 OHOS 分支）、JDK 17、Linux Android SDK Command-line Tools 和 NDK。请按本机实际目录设置 `ANDROID_HOME`，在终端确认 SDK 许可。
+已构建 ARM64 APK 并校验签名，**未做 Android 真机测试**。现有宿主为 Kotlin，最低 API 24。使用官方 Flutter 3.35.7（不是 OHOS 分支）、JDK 17、Linux Android SDK Command-line Tools 和 NDK。请按本机实际目录设置 `ANDROID_HOME`，在终端确认 SDK 许可。
 
 ```bash
 export ANDROID_HOME="$HOME/Android/Sdk"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;27.0.12077973"
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
 flutter doctor --android-licenses
 flutter doctor -v
 bash scripts/build-android.sh
 ```
 
 脚本准备 Rust 目标 `aarch64-linux-android`，将动态库放到 `jniLibs/arm64-v8a/`，执行 Flutter debug 构建并校验 APK 内的 `librove_ffi.so`。预期文件为 `apps/mobile/build/app/outputs/flutter-apk/app-debug.apk`。此包仅供调试，没有配置发行密钥。Android 暂未接入扫码和云推送提供方；请使用手动连接。
+
+使用 `bash scripts/build-android.sh release` 生成未签名的 `app-release.apk`。使用自己的密钥通过 `apksigner sign` 签名，再执行 `apksigner verify --verbose --print-certs`。官方发行版签名证书的 SHA-256 为 `19bc5dfd86eebac5db58835b9a88eb69d2638711c690f01e10b1be4acc36e02a`。
 
 ## iOS
 

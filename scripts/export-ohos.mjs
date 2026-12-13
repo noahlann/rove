@@ -59,4 +59,6 @@ for (const name of ['libapp.so','librove_ffi.so']) {
 }
 copy(join(stage,'flutter_assets'),'entry/src/main/resources/rawfile/flutter_assets');
 copyFileSync(join(root,'scripts/hap-windows.cmd'),join(out,'hap-windows.cmd'));
-execFileSync('cmd.exe',['/d','/c','hap-windows.cmd'],{cwd:out,stdio:'inherit'});
+const mode = process.env.ROVE_HAP_MODE ?? 'debug';
+if (!['debug', 'release'].includes(mode)) throw Error('Invalid ROVE_HAP_MODE');
+execFileSync('cmd.exe',['/d','/c','hap-windows.cmd',mode],{cwd:out,stdio:'inherit'});
