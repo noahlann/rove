@@ -320,11 +320,14 @@ pub(crate) async fn exchange(
 pub(crate) async fn devices(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Query(query): Query<NoticeQuery>,
 ) -> Result<Json<Value>, ApiError> {
     admin(&principal)?;
-    Ok(Json(
-        json!({"items":state.store.run(|store|store.devices()).await?}),
-    ))
+    if query.cursor.as_ref().is_some_and(|s| s.is_empty() || s.len() > 128) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_cursor", "Invalid device cursor"));
+    }
+    let (items, next) = state.store.run(move |store| store.devices(query.cursor.as_deref())).await?;
+    Ok(Json(json!({"items":items, "next_cursor":next})))
 }
 pub(crate) async fn revoke(
     State(state): State<AppState>,
@@ -458,7 +461,7 @@ pub(crate) async fn settings(State(state): State<AppState>) -> Result<Json<Value
         .await?;
     let preferences = notification_preferences(saved);
     Ok(Json(
-        json!({"notifications":preferences,"limits":{"task_window":32,"item_window":128,"text_bytes":131072,"history_items":24,"workspaces":16,"devices":64},"transport":"Use your existing secure network or TLS endpoint","platform":std::env::consts::OS}),
+        json!({"notifications":preferences,"limits":{"task_window":32,"item_window":128,"text_bytes":131072,"history_items":24,"workspaces":16,"device_page":128},"transport":"Use your existing secure network or TLS endpoint","platform":std::env::consts::OS}),
     ))
 }
 pub(crate) async fn save_settings(

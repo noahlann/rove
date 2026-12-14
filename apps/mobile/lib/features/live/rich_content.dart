@@ -358,14 +358,23 @@ Widget markdownContent(
 );
 
 class AnswerPage extends StatelessWidget {
-  const AnswerPage({super.key, required this.controller, required this.detail});
+  const AnswerPage({
+    super.key,
+    required this.controller,
+    required this.detail,
+    this.machineName,
+  });
+  final String? machineName;
   final RoveController controller;
   final Json detail;
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
       title: Text(
-        field(detail, 'result_title', '本轮结果'),
+        [
+          if (machineName != null) machineName,
+          field(detail, 'result_title', '本轮结果'),
+        ].join(' · '),
         overflow: TextOverflow.ellipsis,
       ),
       actions: [

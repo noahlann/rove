@@ -59,7 +59,7 @@ pub(crate) async fn diagnostics(
         None
     };
     Ok(Json(
-        json!({"kind":"rove-local-diagnostics","version":env!("CARGO_PKG_VERSION"),"created_at_ms":now_ms(),"platform":std::env::consts::OS,"storage":storage,"engine":engine,"notification_channel":{"configured":std::env::var_os("ROVE_NOTIFICATION_CONFIG").is_some(),"kind":"webhook","push_kit_configured":state.store.push.is_some(),"push_test":state.store.push.as_ref().map(|k|k.test),"device_delivery_verified":false},"budgets":{"http_concurrency":64,"store_queue":128,"streams":8,"terminal_output_frames":64,"terminal_frame_bytes":8192,"file_chunk_bytes":65536,"file_max_bytes":10485760,"audit_retention_records":10000},"scope":"Current engine summaries and errors, bounded counters; no tokens, prompt bodies or raw terminal input. No automatic upload."}),
+        json!({"kind":"rove-local-diagnostics","version":env!("CARGO_PKG_VERSION"),"created_at_ms":now_ms(),"platform":std::env::consts::OS,"storage":storage,"engine":engine,"notification_channel":{"configured":std::env::var_os("ROVE_NOTIFICATION_CONFIG").is_some(),"kind":"webhook","push_kit_configured":state.store.push.is_some(),"push_test":state.store.push.as_ref().map(|k|k.test),"device_delivery_verified":false},"budgets":{"http_concurrency":64,"store_queue":128,"streams_per_device":crate::stream::STREAMS_PER_DEVICE,"pending_handshakes":crate::stream::HANDSHAKES,"terminal_output_frames":64,"terminal_frame_bytes":8192,"file_chunk_bytes":65536,"file_max_bytes":10485760,"audit_retention_records":10000},"scope":"Current engine summaries and errors, bounded counters; no tokens, prompt bodies or raw terminal input. No automatic upload."}),
     ))
 }
 

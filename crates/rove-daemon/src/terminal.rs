@@ -1040,21 +1040,20 @@ pub(crate) async fn upgrade(
 ) -> Result<Response, ApiError> {
     crate::stream::check_origin(&headers)?;
     let permit = state
-        .stream_permits
+        .handshakes
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
-                "At most eight streams may be open",
+                "Too many pending WebSocket handshakes",
             )
         })?;
     Ok(ws
         .max_message_size(4096)
         .on_upgrade(move |mut socket| async move {
-            let _permit = permit;
-            serve(&mut socket, &state, &id).await;
+            serve(&mut socket, &state, &id, permit).await;
             let _ = timeout(Duration::from_secs(5), socket.send(Message::Close(None))).await;
         }))
 }
@@ -1066,7 +1065,12 @@ async fn send(socket: &mut WebSocket, value: &Value) -> bool {
     .await
     .is_ok_and(|result| result.is_ok())
 }
-async fn serve(socket: &mut WebSocket, state: &AppState, id: &str) {
+async fn serve(
+    socket: &mut WebSocket,
+    state: &AppState,
+    id: &str,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let mut revocations = state.identity.revocations.subscribe();
     let mut shutdown = state.store.shutdown.subscribe();
     let token = match timeout(Duration::from_secs(5), socket.recv()).await {
@@ -1083,6 +1087,11 @@ async fn serve(socket: &mut WebSocket, state: &AppState, id: &str) {
         let _ = send(socket, &json!({"type":"error","code":"unauthorized"})).await;
         return;
     };
+    let Some(_subscription) = state.streams.reserve(&principal.id) else {
+        let _ = send(socket, &json!({"type":"error","code":"overloaded"})).await;
+        return;
+    };
+    drop(permit);
     let (snapshot, mut updates) = match state.terminals.snapshot(id).await {
         Ok(value) => value,
         Err(error) => {

@@ -46,7 +46,8 @@ struct AppState {
     store: StoreHandle,
     identity: identity::Identity,
     permits: Arc<Semaphore>,
-    stream_permits: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    streams: stream::Streams,
     voice: Arc<voice::Voice>,
     codex: Option<CodexHandle>,
 }
@@ -71,7 +72,8 @@ pub fn app_with_codex(
         identity: identity::Identity::new(store.clone(), token),
         store,
         permits: Arc::new(Semaphore::new(REQUEST_CONCURRENCY)),
-        stream_permits: Arc::new(Semaphore::new(8)),
+        handshakes: Arc::new(Semaphore::new(stream::HANDSHAKES)),
+        streams: stream::Streams::default(),
         voice: Arc::new(voice::Voice::from_env()),
         codex,
     };

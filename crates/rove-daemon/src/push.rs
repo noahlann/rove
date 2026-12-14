@@ -153,7 +153,11 @@ impl PushKit {
     }
     fn payload(&self, job: &PushJob, token: &str, now: i64) -> Value {
         let (title, body) = push_copy(job);
-        let digest = Sha256::digest(job.route.as_bytes());
+        let digest = Sha256::new()
+            .chain_update(job.machine.as_bytes())
+            .chain_update(b":")
+            .chain_update(job.route.as_bytes())
+            .finalize();
         let notify_id = u32::from_be_bytes(digest[..4].try_into().unwrap()) & 0x7fffffff;
         json!({"payload":{"notification":{
             "category":self.category,"title":title,"body":body,"notifyId":notify_id,
@@ -283,10 +287,16 @@ fn preview_text(value: &str) -> bool {
 
 fn push_copy(job: &PushJob) -> (String, String) {
     let generic = notice_text(&job.kind);
+    // Use only the opaque machine identity already in the click action.
+    let title = if job.machine.len() == 32 && job.machine.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("Rove · #{}", &job.machine[..6])
+    } else {
+        "Rove".to_owned()
+    };
     if !job.preview {
-        return ("Rove".into(), generic.into());
+        return (title, generic.into());
     }
-    let mut labels = vec!["Rove"];
+    let mut labels = vec![title.as_str()];
     if let Some(name) = job.workspace.as_deref().filter(|s| preview_text(s) && s.chars().count() <= 32) {
         labels.push(name);
     }
@@ -589,5 +599,13 @@ mod tests {
         let production = kit.payload(&job, "token", 1000);
         assert_eq!(production["pushOptions"]["testMessage"], false);
         assert_eq!(production["payload"]["notification"]["category"], "WORK");
+        job.preview = false;
+        job.machine = "a".repeat(32);
+        let first = kit.payload(&job, "token", 1000);
+        job.machine = "b".repeat(32);
+        let second = kit.payload(&job, "token", 1000);
+        assert_ne!(first["payload"]["notification"]["notifyId"], second["payload"]["notification"]["notifyId"]);
+        assert_eq!(second["payload"]["notification"]["title"], "Rove · #bbbbbb");
+        assert!(!second.to_string().contains("RoveApp"));
     }
 }

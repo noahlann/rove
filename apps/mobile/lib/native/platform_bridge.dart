@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/services.dart';
 
 import '../domain/view_models.dart';
@@ -112,13 +113,94 @@ class RovePlatformBridge {
     );
   }
 
-  Future<void> storeDeviceCredential(String value) =>
-      _channel.invokeMethod<void>('storeDeviceCredential', {'value': value});
+  // Small books keep the original slot. For larger books publish the new
+  // manifest last, after every page is safely stored in the inactive bank.
+  static const _slotBytes = 8192;
+  static const _prefix = 'rove-pages-v1:';
+  ({int bank, int count})? _pages(String? root) {
+    if (root == null || !root.startsWith(_prefix)) return null;
+    final parts = root.substring(_prefix.length).split(':');
+    final bank = int.tryParse(parts.first);
+    final count = int.tryParse(parts.last);
+    if (parts.length != 2 ||
+        bank == null ||
+        bank < 0 ||
+        bank > 1 ||
+        count == null ||
+        count < 2) {
+      throw const FormatException('安全存储目录损坏');
+    }
+    return (bank: bank, count: count);
+  }
 
-  Future<String?> readDeviceCredential() =>
+  Future<String?> _root() =>
       _channel.invokeMethod<String>('readDeviceCredential');
-  Future<void> deleteDeviceCredential() =>
-      _channel.invokeMethod<void>('deleteDeviceCredential');
+  Future<String?> readDeviceCredential() async {
+    final root = await _root();
+    final pages = _pages(root);
+    if (pages == null) return root;
+    final encoded = StringBuffer();
+    for (var i = 0; i < pages.count; i++) {
+      final page = await _channel.invokeMethod<String>('readCredentialPage', {
+        'slot': '${pages.bank}.$i',
+      });
+      if (page == null ||
+          page.isEmpty ||
+          (i + 1 < pages.count && page.length != _slotBytes)) {
+        throw const FormatException('安全存储内容不完整，未修改原连接');
+      }
+      encoded.write(page);
+    }
+    return utf8.decode(base64Decode(encoded.toString()));
+  }
+
+  Future<void> _clean(int bank, int count) async {
+    for (var i = 0; i < count; i++) {
+      try {
+        await _channel.invokeMethod<void>('deleteCredentialPage', {
+          'slot': '$bank.$i',
+        });
+      } on PlatformException {
+        // An old encrypted page must not roll back a committed manifest.
+      }
+    }
+  }
+
+  Future<void> storeDeviceCredential(String value) async {
+    final old = _pages(await _root());
+    final bytes = utf8.encode(value);
+    var root = value;
+    final bank = old?.bank == 0 ? 1 : 0;
+    var written = 0;
+    try {
+      if (bytes.length > _slotBytes) {
+        final encoded = base64Encode(bytes);
+        for (var start = 0; start < encoded.length; start += _slotBytes) {
+          final end = (start + _slotBytes).clamp(0, encoded.length);
+          await _channel.invokeMethod<void>('storeCredentialPage', {
+            'slot': '$bank.$written',
+            'value': encoded.substring(start, end),
+          });
+          written++;
+        }
+        root = '$_prefix$bank:$written';
+      }
+      await _channel.invokeMethod<void>('storeDeviceCredential', {
+        'value': root,
+      });
+    } catch (_) {
+      await _clean(bank, written);
+      rethrow;
+    }
+    if (old != null) await _clean(old.bank, old.count);
+  }
+
+  Future<void> deleteDeviceCredential() async {
+    final old = _pages(await _root());
+    await _channel.invokeMethod<void>('deleteDeviceCredential');
+    if (old != null) await _clean(old.bank, old.count);
+  }
+
   Future<void> openNotificationSettings() =>
       _channel.invokeMethod<void>('openNotificationSettings');
 }

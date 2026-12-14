@@ -1,7 +1,8 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../../core/controller.dart';
+import '../../core/machines.dart';
+import '../../domain/view_models.dart';
 import '../../core/pairing.dart';
 import '../../core/projection.dart';
 import '../../core/transport.dart';
@@ -10,7 +11,8 @@ import '../../design/widgets.dart';
 import 'home.dart';
 
 class ConnectionPage extends StatefulWidget {
-  const ConnectionPage({super.key, required this.onToggleTheme});
+  const ConnectionPage({super.key, required this.onToggleTheme, this.addTo});
+  final MachineFleet? addTo;
   final VoidCallback onToggleTheme;
   @override
   State<ConnectionPage> createState() => _ConnectionPageState();
@@ -29,6 +31,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
       _remember = false;
   bool get _busy => _connecting || _inviting;
   String? _savedEndpoint;
+  MachineBook _book = MachineBook();
+  Object? _launch;
+  bool _storageReady = false;
   ({String endpoint, String token})? _paired;
   String? _error;
   static const _platform = RovePlatformBridge();
@@ -38,6 +43,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
       if (event == 'pairingAvailable' && mounted && !_busy) {
         await _invite(emulator: true);
       }
+      if (event == 'launchAvailable' && mounted && !_busy) await _launchSaved();
     });
   }
 
@@ -89,8 +95,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   value: remember,
                   onChanged: (value) => update(() => remember = value == true),
                 ),
-                if (remember && _savedEndpoint != null)
-                  const Text('连接成功后将替换已保存的连接。'),
+                if (remember && _book.entries.isNotEmpty)
+                  const Text('其他电脑的配对将保留。'),
               ],
             ),
             actions: [
@@ -134,28 +140,61 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void initState() {
     super.initState();
     if (kIsWeb && _endpoint.text.isEmpty) _endpoint.text = Uri.base.origin;
-    if (!kIsWeb) {
+    if (widget.addTo != null) {
+      _book = widget.addTo!.book;
+      _storageReady = true;
+      _endpoint.clear();
+      _remember = true;
+    } else if (!kIsWeb) {
       _listen();
       _restore();
     }
   }
 
+  Future<void> _launchSaved() async {
+    if (_busy || !_storageReady || _book.entries.isEmpty) return;
+    try {
+      _launch ??= await _platform.consumeLaunchRequest();
+      if (!mounted || _launch == null || _busy) return;
+      final id = switch (_launch) {
+        PushRoute link => link.machine,
+        RequestLink link => link.machineId,
+        _ => '',
+      };
+      final p = _book.byId(id) ?? _book.byId('');
+      if (p == null) throw StateError('通知所属电脑不在本机，请先配对');
+      _choose(p);
+      await _openSaved();
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    }
+  }
+
+  void _choose(MachineProfile p) {
+    setState(() {
+      _endpoint.text = _savedEndpoint = p.endpoint;
+      _remember = true;
+      _ticket = false;
+      _manual = false;
+      _paired = null;
+      _token.clear();
+      _error = null;
+    });
+  }
+
   Future<void> _restore() async {
     try {
       final encoded = await const RovePlatformBridge().readDeviceCredential();
+      _book = MachineBook.decode(encoded);
+      _storageReady = true;
       if (encoded != null && mounted && !_busy && _token.text.isEmpty) {
-        final value = jsonDecode(encoded) as Json;
-        setState(() {
-          _savedEndpoint = field(value, 'endpoint');
-          _endpoint.text = _savedEndpoint!;
-          _remember = true;
-        });
+        if (_book.primary != null) _choose(_book.primary!);
         if (await const RovePlatformBridge().hasLaunchRequest() &&
             mounted &&
             !_busy &&
             !_ticket &&
             _token.text.isEmpty)
-          await _connect();
+          await _launchSaved();
       }
     } catch (error) {
       if (mounted) setState(() => _error = '读取系统安全存储失败：$error');
@@ -183,17 +222,104 @@ class _ConnectionPageState extends State<ConnectionPage> {
     );
     if (!mounted || confirmed != true) return;
     try {
-      await const RovePlatformBridge().deleteDeviceCredential();
+      final next = _book.without(_savedEndpoint!);
+      await next.save();
+      _book = next;
       if (mounted)
         setState(() {
-          _savedEndpoint = null;
-          _remember = false;
+          _savedEndpoint = next.primary?.endpoint;
+          _remember = _savedEndpoint != null;
+          _endpoint.text = _savedEndpoint ?? '';
           _paired = null;
           _error = null;
           _token.clear();
         });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
+    }
+  }
+
+  Future<void> _openSaved({MachineProfile? only}) async {
+    if (_busy || !_storageReady) return;
+    setState(() {
+      _connecting = true;
+      _error = null;
+    });
+    final machines = MachineFleet(_book);
+    var entered = false;
+    try {
+      final desired =
+          only ??
+          (_launch == null && _book.preferred.isNotEmpty
+              ? _book.primary
+              : null);
+      final RoveController owned;
+      if (only != null) {
+        owned = await machines.ensure(only);
+      } else {
+        final available = machines.firstAvailable(
+          priority: _book.byEndpoint(_savedEndpoint ?? ''),
+        );
+        // A combined view may enter as soon as any computer authenticates.
+        final first = await available;
+        if (desired != null &&
+            machines.find(desired.id) == null &&
+            machines.connecting(desired)) {
+          try {
+            await machines.ensure(desired).timeout(const Duration(seconds: 1));
+          } catch (_) {
+            // A late connection will join the aggregate without stealing focus.
+          }
+        }
+        owned = machines.find(desired?.id ?? '') ?? first;
+      }
+      if (!mounted) return;
+      entered = true;
+      await _enter(owned, machines, desired: desired);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (!entered) machines.dispose();
+      if (mounted) setState(() => _connecting = false);
+    }
+  }
+
+  Future<void> _enter(
+    RoveController owned,
+    MachineFleet? machines, {
+    MachineProfile? desired,
+  }) async {
+    final launch = _launch;
+    _launch = null;
+    _token.clear();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => LiveHome(
+          controller: owned,
+          onToggleTheme: widget.onToggleTheme,
+          fleet: machines,
+          launch: launch,
+          preferred: desired?.id,
+          addMachine: machines == null
+              ? null
+              : (ctx) => Navigator.push<RoveController>(
+                  ctx,
+                  MaterialPageRoute(
+                    builder: (_) => ConnectionPage(
+                      onToggleTheme: widget.onToggleTheme,
+                      addTo: machines,
+                    ),
+                  ),
+                ),
+        ),
+      ),
+    );
+    if (mounted && machines != null) {
+      _book = machines.book;
+      _savedEndpoint = _book.primary?.endpoint;
+      _remember = _savedEndpoint != null;
+      _endpoint.text = _savedEndpoint ?? '';
+      _listen();
     }
   }
 
@@ -208,15 +334,19 @@ class _ConnectionPageState extends State<ConnectionPage> {
     RoveTransport? transport;
     try {
       var token = invite?.ticket ?? _token.text;
-      final endpoint = _endpoint.text;
+      final endpoint = _endpoint.text.trim();
+      final prior = (widget.addTo?.book ?? _book).byEndpoint(endpoint);
+      if (_remember && !_storageReady) throw StateError('安全存储未就绪，无法保存新连接');
+      if (widget.addTo != null &&
+          prior != null &&
+          (widget.addTo!.find(prior.id) != null ||
+              widget.addTo!.connecting(prior))) {
+        throw StateError('该地址已连接，请直接切换电脑');
+      }
       if (!_ticket && token.isEmpty && _paired?.endpoint == endpoint)
         token = _paired!.token;
       if (!_ticket && token.isEmpty && _remember) {
-        final encoded = await const RovePlatformBridge().readDeviceCredential();
-        if (encoded != null) {
-          final saved = jsonDecode(encoded) as Json;
-          if (saved['endpoint'] == endpoint) token = field(saved, 'token');
-        }
+        token = prior?.token ?? '';
       }
       transport = RoveTransport(endpoint, _ticket ? '' : token);
       if (kIsWeb && transport.base.origin != Uri.base.origin)
@@ -247,11 +377,34 @@ class _ConnectionPageState extends State<ConnectionPage> {
       controller = RoveController(transport, core);
       final route = Uri.base.fragment;
       final link = Uri.splitQueryString(route.startsWith('task=') ? route : '');
-      await controller.start(deepLink: link['task']);
+      await controller.start(
+        deepLink: link['task'],
+        expectedMachine: prior?.id,
+      );
+      if (!mounted) {
+        controller.dispose();
+        return;
+      }
+      final machineId = field(controller.identity, 'machine_id');
+      if (machineId.isEmpty) throw StateError('请升级电脑服务后重试，缺少电脑身份');
+      final fleet = widget.addTo;
+      if (fleet?.find(machineId) != null) throw StateError('这台电脑已经连接');
       if (_remember) {
-        await const RovePlatformBridge().storeDeviceCredential(
-          jsonEncode({'endpoint': endpoint, 'token': token}),
+        final current = fleet?.book ?? _book;
+        final next = current.withProfile(
+          MachineProfile(
+            machineId,
+            endpoint,
+            token,
+            alias: current.byId(machineId)?.alias ?? '',
+          ),
         );
+        if (fleet != null) {
+          await fleet.replaceBook(next);
+        } else {
+          await next.save();
+        }
+        _book = next;
         _savedEndpoint = endpoint;
       }
       _paired = null;
@@ -260,17 +413,26 @@ class _ConnectionPageState extends State<ConnectionPage> {
         return;
       }
       final owned = controller;
+      if (fleet != null) {
+        final route = ModalRoute.of(context);
+        if (route == null || !route.isActive) {
+          owned.dispose();
+          return;
+        }
+        fleet.attach(owned);
+        if (route.isCurrent) {
+          Navigator.pop(context, owned);
+        } else {
+          Navigator.of(context).removeRoute(route);
+        }
+        return;
+      }
+      final machines = kIsWeb ? null : MachineFleet(_book);
+      machines?.attach(owned);
       controller = null;
       core = null;
       transport = null;
-      _token.clear();
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) =>
-              LiveHome(controller: owned, onToggleTheme: widget.onToggleTheme),
-        ),
-      );
-      if (mounted && !kIsWeb) _listen();
+      await _enter(owned, machines, desired: _book.byId(machineId));
     } catch (e) {
       controller?.dispose();
       if (controller == null) {
@@ -290,7 +452,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
 
   @override
   void dispose() {
-    if (!kIsWeb) _platform.listen(null);
+    if (!kIsWeb && widget.addTo == null) _platform.listen(null);
     _endpoint.dispose();
     _token.dispose();
     _name.dispose();
@@ -328,27 +490,44 @@ class _ConnectionPageState extends State<ConnectionPage> {
                     const SizedBox(height: 24),
                   ],
                   Text(
-                    fields ? '手动连接' : '接回你的工作',
+                    fields
+                        ? '手动连接'
+                        : widget.addTo != null
+                        ? '添加电脑'
+                        : '接回你的工作',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.headlineLarge,
                   ),
                   const SizedBox(height: 28),
                   if (saved) ...[
-                    Card(
-                      child: ListTile(
-                        leading: const RoveIconTile(Icons.computer_rounded),
-                        title: const Text('我的电脑'),
-                        subtitle: Text(
-                          _savedEndpoint!,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: Icon(
-                          Icons.verified_user_outlined,
-                          color: scheme.primary,
+                    for (final profile in _book.entries)
+                      Card(
+                        child: ListTile(
+                          leading: const RoveIconTile(Icons.computer_rounded),
+                          onTap: _busy
+                              ? null
+                              : () {
+                                  _choose(profile);
+                                  _openSaved(only: profile);
+                                },
+                          title: Text(
+                            profile.alias.isEmpty && _book.entries.length == 1
+                                ? '我的电脑'
+                                : profile.name,
+                          ),
+                          subtitle: Text(
+                            profile.endpoint,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Icon(
+                            profile.endpoint == _savedEndpoint
+                                ? Icons.verified_user_outlined
+                                : Icons.chevron_right,
+                            color: scheme.primary,
+                          ),
                         ),
                       ),
-                    ),
                     const SizedBox(height: 20),
                   ],
                   if (fields) ...[
@@ -454,7 +633,11 @@ class _ConnectionPageState extends State<ConnectionPage> {
                     ),
                   if (fields || saved)
                     FilledButton.icon(
-                      onPressed: _busy ? null : _connect,
+                      onPressed: _busy
+                          ? null
+                          : saved
+                          ? () => _openSaved()
+                          : _connect,
                       icon: _connecting
                           ? const SizedBox(
                               width: 18,
@@ -493,7 +676,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                               _endpoint.text =
                                   _savedEndpoint ??
                                   const String.fromEnvironment('ROVE_ENDPOINT');
-                              _remember = _savedEndpoint != null;
+                              _remember =
+                                  widget.addTo != null ||
+                                  _savedEndpoint != null;
                             }),
                       child: Text(
                         fields

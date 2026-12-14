@@ -18,7 +18,8 @@ import 'transcript.dart';
 import 'transcript_scroll.dart';
 
 class TaskPage extends StatefulWidget {
-  const TaskPage({super.key, required this.controller});
+  const TaskPage({super.key, required this.controller, this.machineName});
+  final String? machineName;
   final RoveController controller;
   @override
   State<TaskPage> createState() => _TaskPageState();
@@ -1736,7 +1737,11 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                   child: Tooltip(
                     message: subtitle ?? '',
                     child: Text(
-                      '${(task['workspace'] as Map?)?['name'] ?? ''} · $subtitle',
+                      [
+                        if (widget.machineName != null) widget.machineName!,
+                        (task['workspace'] as Map?)?['name'] ?? '',
+                        subtitle,
+                      ].join(' · '),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall,

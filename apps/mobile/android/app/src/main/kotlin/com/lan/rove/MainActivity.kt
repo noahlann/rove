@@ -53,27 +53,35 @@ class MainActivity : FlutterActivity() {
                         call.argument<Boolean>("enabled")?.let { prefs.edit().putBoolean("toolSheets", it).apply() }
                         result.success(prefs.getBoolean("toolSheets", false))
                     }
-                    "storeDeviceCredential" -> {
+                    "storeDeviceCredential", "storeCredentialPage" -> {
+                        val slot = credentialSlot(call)
                         val value = call.argument<String>("value") ?: error("Missing credential")
                         require(value.toByteArray().size <= 8192) { "Credential is too large" }
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                         cipher.init(Cipher.ENCRYPT_MODE, key())
+                        if (slot != "connection") cipher.updateAAD(slot.toByteArray())
                         val encoded = Base64.encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-                        check(getSharedPreferences("rove_secure", MODE_PRIVATE).edit().putString("connection", encoded).commit())
+                        check(getSharedPreferences("rove_secure", MODE_PRIVATE).edit().putString(slot, encoded).commit())
                         result.success(null)
                     }
-                    "readDeviceCredential" -> {
-                        val encoded = getSharedPreferences("rove_secure", MODE_PRIVATE).getString("connection", null)
+                    "readDeviceCredential", "readCredentialPage" -> {
+                        val slot = credentialSlot(call)
+                        val encoded = getSharedPreferences("rove_secure", MODE_PRIVATE).getString(slot, null)
                         if (encoded == null) result.success(null) else {
                             val bytes = Base64.decode(encoded, Base64.NO_WRAP)
                             require(bytes.size in 29..16384)
                             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+                            if (slot != "connection") cipher.updateAAD(slot.toByteArray())
                             result.success(String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8))
                         }
                     }
+                    "deleteCredentialPage" -> {
+                        check(getSharedPreferences("rove_secure", MODE_PRIVATE).edit().remove(credentialSlot(call)).commit())
+                        result.success(null)
+                    }
                     "deleteDeviceCredential" -> {
-                        check(getSharedPreferences("rove_secure", MODE_PRIVATE).edit().remove("connection").commit())
+                        check(getSharedPreferences("rove_secure", MODE_PRIVATE).edit().clear().commit())
                         KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
                         result.success(null)
                     }
@@ -92,7 +100,7 @@ class MainActivity : FlutterActivity() {
                         val route = call.argument<String>("route") ?: error("Missing route")
                         val machine = call.argument<String>("machine") ?: error("Missing machine")
                         require(noticeId.matches(route) && noticeId.matches(machine))
-                        if (call.argument<Boolean>("cancel") == true) notifications.cancel(route, 1)
+                        if (call.argument<Boolean>("cancel") == true) notifications.cancel("$machine:$route", 1)
                         else postNotice(machine, route, call.argument<String>("text") ?: "工作提醒",
                             call.argument<Boolean>("sound") != false)
                         result.success(null)
@@ -178,10 +186,17 @@ class MainActivity : FlutterActivity() {
                 else setPriority(Notification.PRIORITY_LOW)
             }
         }
-        notifications.notify(route, 1, builder.setSmallIcon(R.drawable.ic_notice)
+        notifications.notify("$machine:$route", 1, builder.setSmallIcon(R.drawable.ic_notice)
             .setCategory(Notification.CATEGORY_REMINDER).setContentTitle("Rove")
             .setContentText(text.take(256)).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(tap).build())
+    }
+
+    private fun credentialSlot(call: io.flutter.plugin.common.MethodCall): String {
+        if (!call.method.endsWith("CredentialPage")) return "connection"
+        val slot = requireNotNull(call.argument<String>("slot"))
+        require(Regex("[01][.][0-9]+").matches(slot))
+        return "connection.$slot"
     }
 
     private fun key(): SecretKey {

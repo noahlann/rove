@@ -113,7 +113,7 @@ class Projection {
             void Function(Pointer<Uint8>, int)
           >('rove_free_buffer');
       final handle = open();
-      if (handle == 0) throw StateError('客户端实例额度已满');
+      if (handle == 0) throw StateError('客户端核心无法分配连接资源');
       final requests = ReceivePort();
       ports[0].send(requests.sendPort);
       requests.listen((dynamic message) {

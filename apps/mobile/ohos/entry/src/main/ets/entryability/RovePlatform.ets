@@ -72,16 +72,24 @@ export default class RovePlatform implements MethodCallHandler {
       this.launch = null;
       return;
     }
-    if (this.busy) { result.error('platform_busy', 'Another platform operation is active', null); return; }
-    this.busy = true;
+    const interactive = ['scanPairing', 'pickAttachments', 'saveDownload',
+      'requestNotificationPermission', 'openNotificationSettings'].includes(call.method);
+    if (interactive && this.busy) { result.error('platform_busy', 'Another platform operation is active', null); return; }
+    if (interactive) this.busy = true;
     this.handle(call, result).catch((error: BusinessError) => {
       result.error('platform_error', `${error.code}: ${error.message}`, null);
-    }).finally(() => { this.busy = false; });
+    }).finally(() => { if (interactive) this.busy = false; });
   }
 
-  private attributes(): asset.AssetMap {
+  private attributes(call: MethodCall): asset.AssetMap {
     const attributes = new Map<asset.Tag, asset.Value>();
-    attributes.set(asset.Tag.ALIAS, this.encoder.encodeInto('com.lan.rove.connection.v1'));
+    let alias = 'com.lan.rove.connection.v1';
+    if (call.method.endsWith('CredentialPage')) {
+      const slot = call.argument('slot') as string;
+      if (typeof slot !== 'string' || !/^[01]\.[0-9]+$/.test(slot)) throw new Error('Invalid page');
+      alias += '.' + slot;
+    }
+    attributes.set(asset.Tag.ALIAS, this.encoder.encodeInto(alias));
     return attributes;
   }
 
@@ -127,7 +135,12 @@ export default class RovePlatform implements MethodCallHandler {
         if (!/^[a-f0-9]{32}$/.test(route) || !/^[a-f0-9]{32}$/.test(machine)) {
           throw new Error('Invalid notice route');
         }
-        const id = parseInt(route.substring(0, 7), 16) + 1;
+        const key = machine + ':' + route;
+        let hash = 0;
+        for (let i = 0; i < key.length; i++) {
+          hash = (hash * 31 + key.charCodeAt(i)) | 0;
+        }
+        const id = (hash & 0x3fffffff) + 1;
         if (call.argument('cancel') === true) {
           await notificationManager.cancel(id);
         } else {
@@ -158,12 +171,13 @@ export default class RovePlatform implements MethodCallHandler {
         result.success(null);
         break;
       }
+      case 'storeCredentialPage':
       case 'storeDeviceCredential': {
         const value = call.argument('value') as string;
         if (typeof value !== 'string') throw new Error('Missing credential');
         const secret = this.encoder.encodeInto(value);
         if (secret.byteLength > 8192) throw new Error('Credential exceeds 8 KiB');
-        const attributes = this.attributes();
+        const attributes = this.attributes(call);
         attributes.set(asset.Tag.SECRET, secret);
         attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
         attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
@@ -171,8 +185,9 @@ export default class RovePlatform implements MethodCallHandler {
         result.success(null);
         break;
       }
+      case 'readCredentialPage':
       case 'readDeviceCredential': {
-        const attributes = this.attributes();
+        const attributes = this.attributes(call);
         attributes.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
         attributes.set(asset.Tag.RETURN_LIMIT, 1);
         try {
@@ -186,8 +201,9 @@ export default class RovePlatform implements MethodCallHandler {
         }
         break;
       }
+      case 'deleteCredentialPage':
       case 'deleteDeviceCredential': {
-        try { await asset.remove(this.attributes()); } catch (error) {
+        try { await asset.remove(this.attributes(call)); } catch (error) {
           const failure = error as BusinessError;
           if (failure.code !== asset.ErrorCode.NOT_FOUND) throw new Error(`${failure.code}: ${failure.message}`);
         }

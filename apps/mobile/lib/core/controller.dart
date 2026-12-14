@@ -279,7 +279,7 @@ class RoveController extends ChangeNotifier {
   List<Json> get requests => objects(task?['requests']);
   Json get capabilities =>
       Map<String, dynamic>.from(workbench['capabilities'] as Map? ?? {});
-  Future<void> start({String? deepLink}) async {
+  Future<void> start({String? deepLink, String? expectedMachine}) async {
     loading = true;
     notifyListeners();
     try {
@@ -291,6 +291,11 @@ class RoveController extends ChangeNotifier {
         transport.request('/v1/notifications'),
       ]);
       identity = values[0];
+      if (expectedMachine != null &&
+          expectedMachine.isNotEmpty &&
+          identity['machine_id'] != expectedMachine) {
+        throw StateError('电脑身份与原配对不符，请核对地址并重新配对');
+      }
       workbench = values[1];
       catalog = values[2];
       settings = values[3];
@@ -334,6 +339,7 @@ class RoveController extends ChangeNotifier {
     await _socket?.sink.close();
     _socket = null;
     await _frames.catchError((_) {});
+    if (disposed) return;
     selected = id;
     task = null;
     connected = false;
@@ -345,6 +351,7 @@ class RoveController extends ChangeNotifier {
     itemIds.clear();
     error = null;
     await _selectCore();
+    if (disposed) return;
     notifyListeners();
     _connect();
   }
@@ -626,6 +633,7 @@ class RoveController extends ChangeNotifier {
 
   Future<void> refresh() async {
     workbench = await transport.request('/v1/workbench');
+    if (disposed) return;
     tasks
       ..clear()
       ..addAll(objects(workbench['tasks']));
@@ -634,7 +642,7 @@ class RoveController extends ChangeNotifier {
       await _selectCore();
       _connect();
     }
-    notifyListeners();
+    if (!disposed) notifyListeners();
   }
 
   Future<void> pause() async {

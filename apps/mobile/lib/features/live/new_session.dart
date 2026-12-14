@@ -3,7 +3,12 @@ import '../../core/controller.dart';
 import 'choices.dart';
 
 class NewSessionSheet extends StatefulWidget {
-  const NewSessionSheet({super.key, required this.controller});
+  const NewSessionSheet({
+    super.key,
+    required this.controller,
+    this.machineName,
+  });
+  final String? machineName;
   final RoveController controller;
   @override
   State<NewSessionSheet> createState() => _NewSessionSheetState();
@@ -202,7 +207,13 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text('新建会话', style: Theme.of(context).textTheme.titleLarge),
+            Text(
+              [
+                '新建会话',
+                if (widget.machineName != null) widget.machineName,
+              ].join(' · '),
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
             const SizedBox(height: 8),
             ChoiceRow(
               Icons.chat_bubble_outline_rounded,

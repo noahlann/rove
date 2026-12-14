@@ -1,11 +1,11 @@
 use rove_core::{Session, SessionEvent};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 struct ClientRegistry {
     serial: u32,
-    clients: HashMap<u32, rove_core::client::WorkbenchClient>,
+    clients: HashMap<u32, Arc<Mutex<rove_core::client::WorkbenchClient>>>,
 }
 fn clients() -> &'static Mutex<ClientRegistry> {
     static REGISTRY: OnceLock<Mutex<ClientRegistry>> = OnceLock::new();
@@ -22,7 +22,7 @@ pub extern "C" fn rove_client_open() -> u32 {
     let Ok(mut registry) = clients().lock() else {
         return 0;
     };
-    if registry.clients.len() >= 8 {
+    if registry.clients.try_reserve(1).is_err() {
         return 0;
     }
     let Some(id) = registry.serial.checked_add(1) else {
@@ -49,11 +49,15 @@ pub unsafe extern "C" fn rove_client_apply(handle: u32, data: *const u8, len: us
     }
     // Caller supplies a live readable allocation for this bounded call.
     let input = unsafe { std::slice::from_raw_parts(data, len) };
-    let Ok(mut registry) = clients().lock() else {
+    let Ok(registry) = clients().lock() else {
         return error_buffer("client_registry_unavailable");
     };
-    let Some(client) = registry.clients.get_mut(&handle) else {
+    let Some(client) = registry.clients.get(&handle).cloned() else {
         return error_buffer("client_closed");
+    };
+    drop(registry);
+    let Ok(mut client) = client.lock() else {
+        return error_buffer("client_unavailable");
     };
     let result = client.apply(input);
     match result {

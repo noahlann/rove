@@ -14,6 +14,8 @@ class AdministrationPage extends StatefulWidget {
 class _AdministrationPageState extends State<AdministrationPage> {
   RoveController get c => widget.controller;
   List<Json> _devices = [];
+  String? _cursor, _next;
+  bool _loading = false;
   String? _result;
   bool _busy = false;
   @override
@@ -22,12 +24,26 @@ class _AdministrationPageState extends State<AdministrationPage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load([String? cursor]) async {
+    if (_loading) return;
+    setState(() => _loading = true);
     try {
-      final page = await c.transport.request('/v1/devices');
-      if (mounted) setState(() => _devices = objects(page['items']));
+      final page = await c.transport.request(
+        Uri(
+          path: '/v1/devices',
+          queryParameters: cursor == null ? null : {'cursor': cursor},
+        ).toString(),
+      );
+      if (mounted)
+        setState(() {
+          _cursor = cursor;
+          _next = page['next_cursor'] as String?;
+          _devices = objects(page['items']);
+        });
     } catch (e) {
       if (mounted) setState(() => _result = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -201,7 +217,7 @@ class _AdministrationPageState extends State<AdministrationPage> {
                                   '/v1/devices/${Uri.encodeComponent(field(device, 'id'))}/revoke',
                                   body: {},
                                 );
-                                await _load();
+                                if (mounted) await _load(_cursor);
                               } catch (e) {
                                 if (mounted)
                                   setState(() => _result = e.toString());
@@ -209,6 +225,22 @@ class _AdministrationPageState extends State<AdministrationPage> {
                             },
                             child: const Text('撤销'),
                           ),
+                  ),
+                if (_loading) const LinearProgressIndicator(),
+                if (_cursor != null || _next != null)
+                  Wrap(
+                    children: [
+                      if (_cursor != null)
+                        TextButton(
+                          onPressed: _loading ? null : () => _load(),
+                          child: const Text('最新设备'),
+                        ),
+                      if (_next != null)
+                        TextButton(
+                          onPressed: _loading ? null : () => _load(_next),
+                          child: const Text('更早的设备'),
+                        ),
+                    ],
                   ),
                 Padding(
                   padding: const EdgeInsets.all(16),

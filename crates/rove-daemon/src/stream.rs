@@ -13,7 +13,7 @@ use axum::{
 use rove_core::{PROTOCOL_MAJOR, Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, broadcast},
     time::{Instant, interval, timeout},
@@ -23,6 +23,41 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
+
+// Unauthenticated sockets share a short handshake budget. After authentication
+// a terminal or workbench consumes capacity only from the same pairing.
+pub(crate) const STREAMS_PER_DEVICE: usize = 8;
+pub(crate) const HANDSHAKES: usize = 8;
+#[derive(Clone, Default)]
+pub(crate) struct Streams(std::sync::Arc<Mutex<HashMap<Option<String>, usize>>>);
+
+pub(crate) struct Subscription(Streams, Option<String>);
+
+impl Streams {
+    pub(crate) fn reserve(&self, device: &Option<String>) -> Option<Subscription> {
+        let mut counts = self.0.lock().ok()?;
+        let n = counts.entry(device.clone()).or_default();
+        if *n >= STREAMS_PER_DEVICE {
+            return None;
+        }
+        *n += 1;
+        Some(Subscription(self.clone(), device.clone()))
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let Subscription(streams, id) = self;
+        if let Ok(mut counts) = streams.0.lock()
+            && let Some(n) = counts.get_mut(id)
+        {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(id);
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -69,14 +104,14 @@ fn upgrade_mode(
         ));
     }
     let permit = state
-        .stream_permits
+        .handshakes
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
-                "At most 8 event streams may be open",
+                "Too many pending WebSocket handshakes",
             )
         })?;
     Ok(ws
@@ -154,7 +189,7 @@ async fn command(socket: &mut WebSocket) -> Result<ClientMessage, ()> {
 async fn serve(
     mut socket: WebSocket,
     state: AppState,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     managed: bool,
 ) {
     let mut shutdown = state.store.shutdown.subscribe();
@@ -163,12 +198,17 @@ async fn serve(
     }
     tokio::select! {
         _ = shutdown.changed() => {},
-        _ = serve_authenticated(&mut socket, &state, managed) => {},
+        _ = serve_authenticated(&mut socket, &state, managed, permit) => {},
     }
     let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
 }
 
-async fn serve_authenticated(socket: &mut WebSocket, state: &AppState, managed: bool) {
+async fn serve_authenticated(
+    socket: &mut WebSocket,
+    state: &AppState,
+    managed: bool,
+    permit: OwnedSemaphorePermit,
+) {
     let mut revocations = state.identity.revocations.subscribe();
     let Ok(ClientMessage::Authenticate { token }) = command(socket).await else {
         error(socket, "unauthorized", "Authenticate within 5 seconds").await;
@@ -186,6 +226,11 @@ async fn serve_authenticated(socket: &mut WebSocket, state: &AppState, managed: 
             return;
         }
     };
+    let Some(_subscription) = state.streams.reserve(&principal.id) else {
+        error(socket, "overloaded", "Too many streams for this device").await;
+        return;
+    };
+    drop(permit);
     if send(
         socket,
         &json!({"type": "authenticated", "protocol_major": PROTOCOL_MAJOR,"scope":principal.scope}),

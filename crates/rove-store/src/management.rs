@@ -111,14 +111,6 @@ impl Store {
         let scope = scope
             .filter(|actual| expected_scope.is_none_or(|expected| actual == expected))
             .ok_or(StoreError::NotFound)?;
-        let count: i64 = transaction.query_row(
-            "SELECT count(*) FROM devices WHERE revoked_at_ms IS NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        if count >= 64 {
-            return Err(StoreError::InvalidLimit);
-        }
         transaction.execute(
             "UPDATE device_tickets SET consumed_at_ms=?2 WHERE hash=?1",
             params![hash, now],
@@ -152,11 +144,18 @@ impl Store {
             .unwrap_or(false))
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>, StoreError> {
-        let mut query = self.connection.prepare("SELECT id,name,scope,created_at_ms,revoked_at_ms FROM devices ORDER BY (revoked_at_ms IS NULL) DESC,created_at_ms DESC LIMIT 128")?;
-        Ok(query
-            .query_map([], device)?
-            .collect::<Result<Vec<_>, _>>()?)
+    pub fn devices(&self, cursor: Option<&str>) -> Result<(Vec<Device>, Option<String>), StoreError> {
+        // Pairings are append-only. Resolve an opaque device ID to its indexed insertion order.
+        let mut query = self.connection.prepare(
+            "SELECT id,name,scope,created_at_ms,revoked_at_ms FROM devices
+             WHERE rowid < CASE WHEN ?1 IS NULL THEN 9223372036854775807
+               ELSE (SELECT rowid FROM devices WHERE id=?1) END
+             ORDER BY rowid DESC LIMIT 129",
+        )?;
+        let mut items = query.query_map([cursor], device)?.collect::<Result<Vec<_>, _>>()?;
+        let next = (items.len() > 128).then(|| items[127].id.clone());
+        items.truncate(128);
+        Ok((items, next))
     }
 
     pub fn revoke_device(&mut self, id: &str, now: i64) -> Result<(), StoreError> {
@@ -419,6 +418,32 @@ mod tests {
     }
 
     #[test]
+    fn pairing_pages_and_fanout_survive_revocation_across_page_boundaries() {
+        let mut store = Store::open(":memory:").unwrap();
+        for i in 0..137 {
+            let id = format!("phone-{i}");
+            store.create_ticket(&id, "control", 3000, 0).unwrap();
+            store.exchange_ticket(&id, &id, &id, &id, 1).unwrap();
+            store.set_push(&id, Some((&id, b"encrypted")), None).unwrap();
+        }
+        let (first, cursor) = store.devices(None).unwrap();
+        assert_eq!(first.len(), 128);
+        assert_eq!(first[0].id, "phone-136");
+        let (second, end) = store.devices(cursor.as_deref()).unwrap();
+        assert_eq!(second.len(), 9);
+        assert!(end.is_none());
+        assert_eq!(second.last().unwrap().id, "phone-0");
+        store.revoke_device("phone-0", 2).unwrap();
+        assert!(store.device_for_token("phone-0").unwrap().is_none());
+        assert!(store.device_for_token("phone-1").unwrap().is_some());
+        store.native_prompt("prompt", 3, 1000, "open").unwrap();
+        let queued: i64 = store.connection.query_row(
+            "SELECT count(*) FROM push_jobs WHERE id='prompt'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(queued, 136);
+    }
+
+    #[test]
     fn pairing_is_single_use_expires_and_revocation_survives_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("pair.db");
@@ -445,7 +470,7 @@ mod tests {
         let store = Store::open(path).unwrap();
         assert!(store.device_for_token("token").unwrap().is_none());
         assert!(!store.device_active("device").unwrap());
-        assert_eq!(store.devices().unwrap()[0].revoked_at_ms, Some(6));
+        assert_eq!(store.devices(None).unwrap().0[0].revoked_at_ms, Some(6));
     }
 
     #[test]
