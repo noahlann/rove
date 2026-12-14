@@ -60,6 +60,8 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
                 rich_truncated |= kept.len() != text.len();
                 rich_bytes += kept.len();
                 content.push(MessageContent::Text { text: kept });
+            } else if matches!(part["type"].as_str(), Some("audio" | "localAudio")) {
+                content.push(MessageContent::Text { text: "[语音消息]".into() });
             } else if let Some(source) = part["path"]
                 .as_str()
                 .or_else(|| part["url"].as_str())
@@ -193,7 +195,10 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
         "enteredReviewMode" | "exitedReviewMode" => {
             ("notice", value["review"].as_str().unwrap_or(kind).into())
         }
-        "contextCompaction" => ("notice", "Context compacted".into()),
+        "contextCompaction" => (
+            "notice",
+            if completed { "上下文已压缩" } else { "正在压缩上下文…" }.into(),
+        ),
         "mcpToolCall"
         | "dynamicToolCall"
         | "webSearch"

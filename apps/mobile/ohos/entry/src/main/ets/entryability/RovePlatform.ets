@@ -2,7 +2,7 @@ import { FlutterEngine, MethodCall, MethodCallHandler, MethodChannel, MethodResu
 import { common, Want } from '@kit.AbilityKit';
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -140,12 +140,20 @@ export default class RovePlatform implements MethodCallHandler {
             wants: [target], operationType: wantAgent.OperationType.START_ABILITY,
             requestCode: id, wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
           });
-          await notificationManager.publish({
+          const muted = call.argument('sound') === false;
+          const request: notificationManager.NotificationRequest = {
             id: id, wantAgent: agent, isAlertOnce: true, tapDismissed: true,
+            notificationSlotType: muted && deviceInfo.sdkApiVersion < 23
+              ? notificationManager.SlotType.CONTENT_INFORMATION : notificationManager.SlotType.SERVICE_INFORMATION,
             deliveryTime: Date.now(), autoDeletedTime: Date.now() + 600000,
             content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
               normal: { title: 'Rove', text: text } }
-          });
+          };
+          if (muted && deviceInfo.sdkApiVersion >= 23) {
+            // NotificationFlagStatus.TYPE_CLOSE; the SDK only exposes this type through NotificationRequest.
+            request.notificationFlags = { soundEnabled: 2 };
+          }
+          await notificationManager.publish(request);
         }
         result.success(null);
         break;
@@ -193,8 +201,25 @@ export default class RovePlatform implements MethodCallHandler {
       case 'notificationEnabled':
         result.success(await notificationManager.isNotificationEnabled());
         break;
+      case 'notificationPresentation': {
+        const presentation = new Map<string, boolean>();
+        presentation.set('pushSupported', true);
+        if (deviceInfo.sdkApiVersion >= 20) {
+          const setting = await notificationManager.getNotificationSetting();
+          presentation.set('sound', setting.soundEnabled);
+          if (deviceInfo.sdkApiVersion >= 26 && setting.bannerEnabled !== undefined) {
+            presentation.set('banner', setting.bannerEnabled);
+          }
+        }
+        result.success(presentation);
+        break;
+      }
       case 'openNotificationSettings':
-        await this.context.startAbility({ action: 'action.settings.appNotification', parameters: { bundleName: this.context.abilityInfo.bundleName } });
+        if (deviceInfo.sdkApiVersion >= 26) {
+          await notificationManager.openNotificationSettingsWithResult(this.context);
+        } else {
+          await notificationManager.openNotificationSettings(this.context);
+        }
         result.success(null);
         break;
       case 'registerPush':

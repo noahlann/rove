@@ -38,6 +38,20 @@ pub(crate) struct PushKit {
     category: String,
 }
 
+fn work_category(configured: Option<&str>) -> anyhow::Result<&str> {
+    let category = match configured.map(str::trim) {
+        // The old deployment template explicitly set the previous default.
+        None | Some("" | "MARKETING") => "WORK",
+        Some(value) => value,
+    };
+    anyhow::ensure!(
+        (1..=48).contains(&category.len())
+            && category.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
+        "Invalid Push Kit category"
+    );
+    Ok(category)
+}
+
 impl PushKit {
     pub fn load() -> anyhow::Result<Option<Self>> {
         let Some(path) = std::env::var_os("ROVE_HUAWEI_SERVICE_ACCOUNT") else {
@@ -49,8 +63,9 @@ impl PushKit {
             Ok("test") | Err(_) => true,
             _ => anyhow::bail!("Use test or production for ROVE_PUSH_MODE"),
         };
-        let category = std::env::var("ROVE_PUSH_CATEGORY").unwrap_or_else(|_| "MARKETING".into());
-        Ok(Some(Self::new(account, test, category)?))
+        let configured = std::env::var("ROVE_PUSH_CATEGORY").ok();
+        let category = work_category(configured.as_deref())?;
+        Ok(Some(Self::new(account, test, category.into())?))
     }
     fn new(account: Account, test: bool, category: String) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -59,13 +74,6 @@ impl PushKit {
                 && !account.sub_account.is_empty()
                 && !account.key_id.is_empty(),
             "Invalid Huawei service account"
-        );
-        anyhow::ensure!(
-            (1..=48).contains(&category.len())
-                && category
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b == b'_'),
-            "Invalid Push Kit category"
         );
         let der = STANDARD.decode(
             account
@@ -149,16 +157,17 @@ impl PushKit {
         let notify_id = u32::from_be_bytes(digest[..4].try_into().unwrap()) & 0x7fffffff;
         json!({"payload":{"notification":{
             "category":self.category,"title":title,"body":body,"notifyId":notify_id,
+            "notificationFlags":{"isSoundEnabled":job.sound},
             "foregroundShow":true, "clickAction":{"actionType":0,"data":{"machine_id":job.machine,"rove_route":job.route}}
         }},"target":{"token":[token]},"pushOptions":{"testMessage":self.test,"ttl":((job.expires-now)/1000).clamp(0,600)}})
     }
-    async fn deliver(&self, job: &PushJob) -> Outcome {
+    async fn deliver(&self, job: &PushJob) -> (Outcome, Option<TestRequest>) {
         let Some(jwt) = self.jwt(now_ms() / 1000) else {
-            return Outcome::Reject("signature".into());
+            return (Outcome::Reject("signature".into()), None);
         };
         let mut bytes = job.ciphertext.clone();
         let Some(token) = self.token(&job.device, &mut bytes) else {
-            return Outcome::Reject("register_device_again".into());
+            return (Outcome::Reject("register_device_again".into()), None);
         };
         let body = self.payload(job, token, now_ms());
         let settings = format!(
@@ -167,8 +176,16 @@ impl PushKit {
             curl_quote(&body.to_string())
         );
         match post_json(settings).await {
-            Ok((status, body)) => classify(status, &body),
-            Err(_) => Outcome::Retry("transport".into()),
+            Ok((status, body)) => {
+                let response: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let trace = if self.test {
+                    TestRequest::from_response(&response, &job.device, token)
+                } else {
+                    None
+                };
+                (classify(status, &response), trace)
+            }
+            Err(_) => (Outcome::Retry("transport".into()), None),
         }
     }
 }
@@ -180,8 +197,7 @@ enum Outcome {
     Reject(String),
     InvalidToken,
 }
-fn classify(status: u16, body: &[u8]) -> Outcome {
-    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+fn classify(status: u16, v: &Value) -> Outcome {
     let code = v["code"]
         .as_str()
         .filter(|v| v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()))
@@ -196,6 +212,61 @@ fn classify(status: u16, body: &[u8]) -> Outcome {
         (200..=299, "invalid_response") => Outcome::Retry(error),
         _ => Outcome::Reject(error),
     }
+}
+
+const TRACE_KEY: &str = "push_test_requests";
+const TRACE_LIMIT: usize = 64;
+const TRACE_TTL_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+
+#[derive(Deserialize, serde::Serialize)]
+struct TestRequest {
+    at_ms: i64,
+    device: String,
+    code: String,
+    request_id: String,
+}
+
+impl TestRequest {
+    fn from_response(response: &Value, device: &str, token: &str) -> Option<Self> {
+        // Huawei's msg field can contain rejected tokens. Never retain the raw response.
+        let id = response["requestId"].as_str()?;
+        let code = response["code"].as_str()?;
+        if id == token || !(1..=128).contains(&id.len())
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            || code.len() != 8 || !code.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            at_ms: now_ms(),
+            device: hash(device)[..8].to_owned(),
+            code: code.to_owned(),
+            request_id: id.to_owned(),
+        })
+    }
+
+    fn recent(store: &rove_store::Store, now: i64) -> Result<Vec<Self>, rove_store::StoreError> {
+        let mut records: Vec<Self> = store.setting(TRACE_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        records.retain(|row| row.at_ms > now.saturating_sub(TRACE_TTL_MS));
+        Ok(records)
+    }
+
+    fn record(self, store: &mut rove_store::Store) -> Result<(), rove_store::StoreError> {
+        let mut records = Self::recent(store, self.at_ms)?;
+        records.truncate(TRACE_LIMIT - 1);
+        records.insert(0, self);
+        store.save_setting(TRACE_KEY, &serde_json::to_string(&records)?)
+    }
+}
+
+pub(crate) async fn test_requests(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    crate::identity::admin(&principal)?;
+    let rows = state.store.run(|s| TestRequest::recent(s, now_ms())).await?;
+    Ok(Json(json!({"items":rows})))
 }
 
 // Preview is opt-in per pairing. Never use a prompt, session title or raw hook data.
@@ -259,7 +330,7 @@ pub fn start_push(store: StoreHandle) -> tokio::task::JoinHandle<()> {
                         break;
                     }
                 };
-                let outcome =
+                let (outcome, trace) =
                     tokio::select! {_=shutdown.changed()=>return,result=kit.deliver(&job)=>result};
                 if let Err(e) = store
                     .run(move |s| {
@@ -273,7 +344,12 @@ pub fn start_push(store: StoreHandle) -> tokio::task::JoinHandle<()> {
                             matches!(outcome, Outcome::Retry(_)),
                             outcome == Outcome::InvalidToken,
                             now_ms(),
-                        )
+                        )?;
+                        // A diagnostic write failure must never cause another delivery.
+                        if let Some(trace) = trace {
+                            trace.record(s)?;
+                        }
+                        Ok(())
                     })
                     .await
                 {
@@ -293,9 +369,12 @@ pub(crate) async fn status(
         Some(id) => state.store.run(move |s| Ok((s.push_enabled(&id)?,s.push_preview(&id)?))).await?,
         None => (false,false),
     };
-    Ok(Json(
-        json!({"configured":state.store.push.is_some(),"test":state.store.push.as_ref().map(|k|k.test),"paired":paired,"enabled":enabled,"preview":preview}),
-    ))
+    let kit = state.store.push.as_ref();
+    Ok(Json(json!({
+        "configured": kit.is_some(), "test": kit.map(|k| k.test),
+        "requested_category": kit.map(|k| &k.category),
+        "paired": paired, "enabled": enabled, "preview": preview
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,18 +460,54 @@ pub(crate) async fn resolve(
 mod tests {
     use super::*;
     #[test]
+    fn work_reminders_migrate_the_legacy_category() {
+        for configured in [None, Some(""), Some("MARKETING"), Some(" WORK ")] {
+            assert_eq!(work_category(configured).unwrap(), "WORK");
+        }
+        assert!(work_category(Some("wrong value")).is_err());
+        assert!(work_category(Some(&"A".repeat(49))).is_err());
+    }
+    #[test]
     fn push_business_status_is_required() {
-        assert_eq!(classify(200, br#"{"code":"80000000"}"#), Outcome::Accepted);
+        assert_eq!(classify(200, &json!({"code":"80000000"})), Outcome::Accepted);
         assert_eq!(
-            classify(200, br#"{"code":"80300007"}"#),
+            classify(200, &json!({"code":"80300007"})),
             Outcome::InvalidToken
         );
         assert!(matches!(
-            classify(200, br#"{"code":"80200001"}"#),
+            classify(200, &json!({"code":"80200001"})),
             Outcome::Reject(_)
         ));
-        assert!(matches!(classify(200, b""), Outcome::Retry(_)));
-        assert!(matches!(classify(429, b""), Outcome::Retry(_)));
+        assert!(matches!(classify(200, &Value::Null), Outcome::Retry(_)));
+        assert!(matches!(classify(429, &Value::Null), Outcome::Retry(_)));
+    }
+    #[test]
+    fn test_requests_are_private_bounded_and_expire() {
+        let mut store = rove_store::Store::open(":memory:").unwrap();
+        let response = json!({"code":"80000000","msg":"private body","token":"secret"});
+        for bad in ["", "id\nwrong", "secret", &"x".repeat(129)] {
+            let mut row = response.clone();
+            row["requestId"] = json!(bad);
+            assert!(TestRequest::from_response(&row, "device-id", "secret").is_none());
+        }
+        let start = now_ms();
+        for n in 0..=TRACE_LIMIT {
+            let mut row = response.clone();
+            row["requestId"] = json!(format!("request-{n}"));
+            let mut trace = TestRequest::from_response(&row, "device-id", "secret").unwrap();
+            trace.at_ms = start + n as i64;
+            trace.record(&mut store).unwrap();
+        }
+        let data = store.setting(TRACE_KEY).unwrap().unwrap();
+        for private in ["device-id", "secret", "private body", "token"] {
+            assert!(!data.contains(private));
+        }
+        let end = start + TRACE_LIMIT as i64;
+        let records = TestRequest::recent(&store, end).unwrap();
+        assert_eq!(records.len(), TRACE_LIMIT);
+        assert_eq!(records[0].request_id, format!("request-{TRACE_LIMIT}"));
+        assert_eq!(records[0].code, "80000000");
+        assert!(TestRequest::recent(&store, end + TRACE_TTL_MS).unwrap().is_empty());
     }
     #[test]
     fn push_signs_ps256_binds_tokens_and_keeps_click_data_opaque() {
@@ -407,7 +522,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(key.status.success());
-        let kit = PushKit::new(
+        let mut kit = PushKit::new(
             Account {
                 sub_account: "account".into(),
                 project_id: "123".into(),
@@ -415,7 +530,7 @@ mod tests {
                 private_key: String::from_utf8(key.stdout).unwrap(),
             },
             true,
-            "MARKETING".into(),
+            work_category(None).unwrap().into(),
         )
         .unwrap();
         let jwt = kit.jwt(123).unwrap();
@@ -440,11 +555,15 @@ mod tests {
             expires: 601000,
             attempt: 1,
             preview: false,
+            sound: true,
             workspace: Some("RoveApp".into()),
             provider: Some("codex".into()),
             summary: Some("完成预览，测试通过".into()),
         };
         let body = kit.payload(&job, "token", 1000);
+        assert_eq!(body["payload"]["notification"]["category"], "WORK");
+        assert_eq!(body["payload"]["notification"]["foregroundShow"], true);
+        assert_eq!(body["payload"]["notification"]["notificationFlags"]["isSoundEnabled"], true);
         assert_eq!(
             body["payload"]["notification"]["clickAction"]["data"],
             json!({"machine_id":"machine","rove_route":"opaque"})
@@ -452,9 +571,12 @@ mod tests {
         assert!(!body.to_string().contains("secret-session"));
         assert!(!body.to_string().contains("RoveApp"));
         job.preview = true;
+        job.sound = false;
         job.kind = "completed".into();
         let enriched = kit.payload(&job, "token", 1000);
         let msg = &enriched["payload"]["notification"];
+        assert_eq!(msg["category"], "WORK");
+        assert_eq!(msg["notificationFlags"]["isSoundEnabled"], false);
         assert_eq!(msg["title"],"Rove · RoveApp · Codex");
         assert_eq!(msg["body"],"完成预览，测试通过");
         assert_eq!(msg["clickAction"],body["payload"]["notification"]["clickAction"]);
@@ -463,5 +585,9 @@ mod tests {
             assert_eq!(push_copy(&job).1,notice_text("completed"));
         }
         assert_eq!(body["pushOptions"], json!({"ttl":600,"testMessage":true}));
+        kit.test = false;
+        let production = kit.payload(&job, "token", 1000);
+        assert_eq!(production["pushOptions"]["testMessage"], false);
+        assert_eq!(production["payload"]["notification"]["category"], "WORK");
     }
 }

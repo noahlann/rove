@@ -160,6 +160,7 @@ struct Actor {
     deltas: HashMap<(String, String), String>,
     answers: HashMap<String, (String, String, bool)>,
     shared: bool,
+    audio_input: bool,
     version: String,
     hydrated: HashSet<String>,
     subscriptions: HashSet<String>,
@@ -222,6 +223,7 @@ impl CodexHandle {
             deltas: HashMap::new(),
             answers: HashMap::new(),
             shared: connection.shared,
+            audio_input: crate::voice::native_audio(),
             version: connection.version,
             hydrated: HashSet::new(),
             subscriptions: HashSet::new(),
@@ -408,7 +410,7 @@ impl Actor {
                         }
                         let mut tasks = self.tasks.values().map(TaskView::summary).collect::<Vec<_>>();
                         tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at_ms));
-                        let _ = reply.send(Ok(json!({"connected":self.diagnostic.is_none(), "provider":"codex", "version":self.version, "mode":if self.shared {"shared_codex"} else {"managed_codex"}, "protocol":if self.shared {"app-server/unix-websocket"} else {"app-server/stdio"}, "capabilities":{"start":true,"prompt":true,"approve":true,"answer":true,"interrupt":true,"rename":true,"archive":true,"unarchive":self.shared,"models":true,"live_attach":self.shared,"cold_resume":self.shared,"steer":self.shared,"history":self.shared,"fork":self.shared,"revert":self.shared,"artifacts":true,"terminal":false,"push":self.store.push.is_some(),"web_notifications":true,"ordered_input":true,"image_input":true,"image_output":true,"file_diffs":true,"thread_settings":self.shared,"plan_mode":self.shared,"goals":self.shared}, "workspaces":self.workspaces, "tasks":tasks, "error":self.diagnostic})));
+                        let _ = reply.send(Ok(json!({"connected":self.diagnostic.is_none(), "provider":"codex", "version":self.version, "mode":if self.shared {"shared_codex"} else {"managed_codex"}, "protocol":if self.shared {"app-server/unix-websocket"} else {"app-server/stdio"}, "capabilities":{"start":true,"prompt":true,"approve":true,"answer":true,"interrupt":true,"rename":true,"archive":true,"unarchive":self.shared,"models":true,"live_attach":self.shared,"cold_resume":self.shared,"steer":self.shared,"history":self.shared,"fork":self.shared,"revert":self.shared,"artifacts":true,"terminal":false,"push":self.store.push.is_some(),"web_notifications":true,"ordered_input":true,"image_input":true,"image_output":true,"file_diffs":true,"thread_settings":self.shared,"plan_mode":self.shared,"goals":self.shared,"compact":self.shared}, "workspaces":self.workspaces, "tasks":tasks, "error":self.diagnostic})));
                     }
                     Some(Action::MediaScope(id, path, reply)) => {
                         if self.shared && self.diagnostic.is_none() && !self.hydrated.contains(&id) {
@@ -638,10 +640,10 @@ impl Actor {
                 && self
                     .pending
                     .values()
-                    .any(|pending| pending.kind == "message" && pending.task_id == task_id)
+                    .any(|pending| matches!(pending.kind.as_str(), "message" | "compact") && pending.task_id == task_id)
             {
                 return Err(CodexError::Conflict(
-                    "Wait for the pending message acknowledgment".into(),
+                    "Wait for the pending message or compaction acknowledgment".into(),
                 ));
             }
             let task = self
@@ -692,6 +694,23 @@ impl Actor {
                         return Err(CodexError::Invalid("没有要更新的设置".into()));
                     }
                     ("thread/settings/update",params)
+                }
+                "compact" => {
+                    if !self.shared {
+                        return Err(CodexError::Unavailable(
+                            "当前适配器不支持上下文压缩".into(),
+                        ));
+                    }
+                    if command.history_generation.as_ref() != Some(&task.history_generation)
+                        || !matches!(task.status.as_str(), "idle" | "interrupted" | "failed")
+                        || !task.requests.is_empty()
+                        || self.pending.values().any(|p| p.task_id == task_id)
+                    {
+                        return Err(CodexError::Conflict(
+                            "请同步最新会话，等待当前操作结束后再压缩上下文".into(),
+                        ));
+                    }
+                    ("thread/compact/start", json!({"threadId":task.id}))
                 }
                 "goal-set" | "goal-clear" => {
                     if !self.shared {

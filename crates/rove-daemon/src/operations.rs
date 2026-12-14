@@ -222,15 +222,10 @@ pub fn start_maintenance(store: StoreHandle) -> anyhow::Result<tokio::task::Join
                             if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                                 continue;
                             }
-                            match tokio::fs::remove_file(store.root.join("artifacts").join(&id))
+                            match crate::files::remove_artifact(store.root.join("artifacts").join(&id))
                                 .await
                             {
                                 Ok(()) => {
-                                    let _ = store
-                                        .run(move |store| store.forget_file_tombstone(&id))
-                                        .await;
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                     let _ = store
                                         .run(move |store| store.forget_file_tombstone(&id))
                                         .await;

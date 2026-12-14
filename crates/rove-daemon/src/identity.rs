@@ -425,23 +425,38 @@ pub(crate) async fn read_notice(
 pub(crate) struct Preferences {
     notify_waiting: bool,
     notify_finished: bool,
+    notify_sound: Option<bool>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             notify_waiting: true,
             notify_finished: true,
+            notify_sound: Some(true),
         }
     }
 }
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum PreferenceUpdate {
+    Alerts(Preferences),
+    Sound { notify_sound: bool },
+}
+
+fn notification_preferences(saved: Option<String>) -> Preferences {
+    let mut preferences = saved
+        .and_then(|value| serde_json::from_str::<Preferences>(&value).ok())
+        .unwrap_or_default();
+    preferences.notify_sound.get_or_insert(true);
+    preferences
+}
+
 pub(crate) async fn settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let saved = state
         .store
         .run(|store| store.setting("notification_preferences"))
         .await?;
-    let preferences = saved
-        .and_then(|value| serde_json::from_str::<Preferences>(&value).ok())
-        .unwrap_or_default();
+    let preferences = notification_preferences(saved);
     Ok(Json(
         json!({"notifications":preferences,"limits":{"task_window":32,"item_window":128,"text_bytes":131072,"history_items":24,"workspaces":16,"devices":64},"transport":"Use your existing secure network or TLS endpoint","platform":std::env::consts::OS}),
     ))
@@ -449,19 +464,26 @@ pub(crate) async fn settings(State(state): State<AppState>) -> Result<Json<Value
 pub(crate) async fn save_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
-    Json(preferences): Json<Preferences>,
+    Json(update): Json<PreferenceUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     admin(&principal)?;
-    let saved = serde_json::to_string(&preferences).map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "Invalid preferences",
-        )
-    })?;
-    state
+    let sound = state.store.notice_sound.clone();
+    let preferences = state
         .store
-        .run(move |store| store.save_setting("notification_preferences", &saved))
+        .run(move |store| {
+            let mut preferences = match update {
+                PreferenceUpdate::Alerts(all) => all,
+                PreferenceUpdate::Sound { notify_sound } => Preferences {
+                    notify_sound: Some(notify_sound),
+                    ..notification_preferences(store.setting("notification_preferences")?)
+                },
+            };
+            // Older clients only send the two event switches.
+            let enabled = *preferences.notify_sound.get_or_insert(*sound.borrow());
+            store.save_setting("notification_preferences", &json!(preferences).to_string())?;
+            sound.send_replace(enabled);
+            Ok(preferences)
+        })
         .await?;
     Ok(Json(json!({"status":"saved","notifications":preferences})))
 }
@@ -524,6 +546,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sound_defaults_on_and_survives_legacy_updates() {
+        let store = StoreHandle::open(":memory:".into(), false).await.unwrap();
+        let router = crate::app(store.clone(), ADMIN).unwrap();
+        let get = request(&router, "/v1/settings", ADMIN, None).await.1;
+        assert_eq!(get["notifications"]["notify_sound"], true);
+        for body in [
+            json!({"notify_waiting":true,"notify_finished":true,"notify_sound":false}),
+            json!({"notify_waiting":false,"notify_finished":true}),
+        ] {
+            let saved = request(&router, "/v1/settings", ADMIN, Some(body)).await.1;
+            assert_eq!(saved["notifications"]["notify_sound"], false);
+            assert!(!*store.notice_sound.borrow());
+        }
+        let get = request(&router, "/v1/settings", ADMIN, None).await.1;
+        assert_eq!(get["notifications"]["notify_sound"], false);
+        assert_eq!(get["notifications"]["notify_waiting"], false);
+        let saved = request(&router, "/v1/settings", ADMIN, Some(json!({"notify_sound":true})))
+            .await.1;
+        assert_eq!(saved["notifications"], json!({
+            "notify_waiting":false, "notify_finished":true, "notify_sound":true
+        }));
+        assert!(*store.notice_sound.borrow());
+        assert!(serde_json::from_value::<PreferenceUpdate>(
+            json!({"notify_sound":false,"unexpected":true})
+        ).is_err());
+    }
+
+    #[tokio::test]
     async fn paired_devices_enforce_read_scope_admin_scope_and_revocation() {
         let directory = tempfile::tempdir().unwrap();
         let store = StoreHandle::open(directory.path().join("auth.db"), false)
@@ -574,6 +624,14 @@ mod tests {
         assert_eq!(
             request(&router, "/v1/devices", token, None).await.0,
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(&router, "/v1/push/test-requests", token, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(&router, "/v1/push/test-requests", ADMIN, None).await.1,
+            json!({"items":[]})
         );
         assert_eq!(
             request(

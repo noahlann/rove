@@ -30,6 +30,7 @@ async fn actor(path: PathBuf) -> Actor {
         deltas: HashMap::new(),
         answers: HashMap::new(),
         shared: false,
+        audio_input: false,
         version: "0.175.0".into(),
         hydrated: HashSet::new(),
         subscriptions: HashSet::new(),
@@ -161,6 +162,41 @@ async fn notification_answers_are_immutable_and_turn_scoped() {
 }
 
 #[tokio::test]
+async fn audio_is_scoped_validated_and_explicitly_enabled() {
+    use rove_core::workbench::MessageInput;
+    let directory = tempfile::tempdir().unwrap();
+    let mut actor = actor(directory.path().join("test.db")).await;
+    created(&mut actor).await;
+    let source = crate::files::native_image(&actor.store, "native-1", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").await.unwrap();
+    let id = source.strip_prefix("artifact:").unwrap().to_owned();
+    let path = crate::files::Files::new(directory.path().into()).path(&id).unwrap();
+    let mut input = command("voice");
+    input.text = None;
+    input.input = vec![MessageInput::Audio { file_id: id.clone() }];
+    actor.shared = true;
+    actor.audio_input = true;
+    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    let pcm = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    std::fs::write(&path, pcm).unwrap();
+    actor.audio_input = false;
+    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    actor.audio_input = true;
+    assert!(actor.message_input(Some("other"), "message", &input).await.is_err());
+    let message = actor.message_input(Some("native-1"), "message", &input).await.unwrap();
+    let wav = path.with_extension("wav");
+    assert_eq!(message, vec![json!({"type":"localAudio","path":wav})]);
+    assert_eq!(std::fs::read(&wav).unwrap(),pcm);
+    assert_eq!(std::fs::read(&path).unwrap(),pcm);
+    #[cfg(unix)]
+    assert_eq!(actor.message_input(Some("native-1"), "message", &input).await.unwrap(),message);
+    input.turn_id = Some("steer".into());
+    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    crate::files::remove_artifact(path.clone()).await.unwrap();
+    assert!(!path.exists() && !wav.exists());
+    crate::files::remove_artifact(path).await.unwrap();
+}
+
+#[tokio::test]
 async fn ordered_images_reach_native_input_and_pin_atomically() {
     use rove_core::workbench::MessageInput;
     let directory = tempfile::tempdir().unwrap();
@@ -232,6 +268,51 @@ async fn ordered_images_reach_native_input_and_pin_atomically() {
 }
 
 #[tokio::test]
+async fn desktop_question_reply_closes_the_live_bar_and_stays_closed_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut actor = actor(dir.path().join("test.db")).await;
+    created(&mut actor).await;
+    actor.shared = true;
+    let id = "native-1";
+    actor.native_message(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"live"}}})).await.unwrap();
+    let question = json!({"type":"agentMessage","id":"call","questions":[{"title":"[P]\nEthan，确认？"}]});
+    let reply = |call:&str, title:&str| {
+        let key = json!(["request_user_input_async",call,0]).to_string();
+        let body = json!([{"questionItemId":key,"question":title,"answer":"确认"}]);
+        json!({"type":"userMessage","id":"reply","content":[{"type":"text","text":
+            format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")}]})
+    };
+    let answer = reply("call","[P] Ethan，确认？");
+    actor.async_input(id,"live",&question).await.unwrap();
+    actor.async_input(id,"older",&answer).await.unwrap();
+    actor.async_input(id,"live",&reply("different","[P] Ethan，确认？")).await.unwrap();
+    actor.async_input(id,"live",&reply("call","[P] Ethan，取消？")).await.unwrap();
+    assert_eq!(actor.tasks[id].requests.len(),1);
+    let mut updates=actor.updates.subscribe();
+    actor.native_message(json!({"method":"item/completed","params":{
+        "threadId":id, "turnId":"live","item":answer
+    }})).await.unwrap();
+    assert!(actor.tasks[id].requests.is_empty());
+    let mut closed=false;
+    let mut resolved=false;
+    while let Ok(update)=updates.try_recv() {
+        let frame:Value=serde_json::from_str(&update.frame).unwrap();
+        closed |= frame["event"]["type"]=="state" && frame["event"]["requests"]==json!([]);
+        resolved |= frame["notification"]["status"]=="resolved";
+    }
+    assert!(closed && resolved);
+    let page=json!({"data":[
+        {"turnId":"live","completedAtMs":1,"item":question},
+        {"turnId":"live","completedAtMs":2,"item":answer}
+    ]});
+    actor.restore_questions(id,"live",&page).await.unwrap();
+    assert!(actor.tasks[id].requests.is_empty());
+    actor.async_input(id,"live",&question).await.unwrap();
+    actor.restore_questions(id,"live",&page).await.unwrap();
+    assert!(actor.tasks[id].requests.is_empty());
+}
+
+#[tokio::test]
 async fn async_questions_restore_partial_answers_and_steer_only_the_active_turn() {
     let dir = tempfile::tempdir().unwrap();
     let mut actor = actor(dir.path().join("test.db")).await;
@@ -298,6 +379,61 @@ async fn settings_can_change_during_execution_without_overwriting_a_later_deskto
     assert_eq!(task.collaboration_mode.as_deref(),Some("default"));
     assert_eq!(task.turn_id.as_deref(),Some("active"));
     assert_eq!(task.status,"running");
+}
+
+#[tokio::test]
+async fn compact_is_fenced_native_and_does_not_replace_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut actor = actor(directory.path().join("compact.db")).await;
+    created(&mut actor).await;
+    let task = Some("native-1".to_owned());
+    let mut compact = command("compact");
+    compact.text = None;
+    let generation = actor.tasks["native-1"].history_generation.clone();
+    compact.history_generation = Some(generation.clone());
+    actor.shared = false;
+    assert!(matches!(
+        actor.begin(task.clone(), None, "compact", &compact).await,
+        Err(CodexError::Unavailable(_))
+    ));
+    actor.shared = true;
+    compact.history_generation = None;
+    assert!(matches!(
+        actor.begin(task.clone(), None, "compact", &compact).await,
+        Err(CodexError::Conflict(_))
+    ));
+    compact.history_generation = Some(generation.clone());
+    actor.tasks.get_mut("native-1").unwrap().status = "running".into();
+    assert!(matches!(
+        actor.begin(task.clone(), None, "compact", &compact).await,
+        Err(CodexError::Conflict(_))
+    ));
+    actor.tasks.get_mut("native-1").unwrap().status = "idle".into();
+    let Begin::Request { id, pending, message } =
+        actor.begin(task.clone(), None, "compact", &compact).await.unwrap()
+    else {
+        panic!("expected native compaction")
+    };
+    assert_eq!(message["method"], "thread/compact/start");
+    assert_eq!(message["params"], json!({"threadId":"native-1"}));
+    actor.pending.insert(id.clone(), *pending);
+    assert!(matches!(
+        actor.begin(task.clone(), None, "compact", &compact).await,
+        Ok(Begin::Joining(_))
+    ));
+    let mut other = compact.clone();
+    other.command_id = "second-compact".to_owned();
+    assert!(matches!(
+        actor.begin(task.clone(), None, "compact", &other).await,
+        Err(CodexError::Conflict(_))
+    ));
+    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    assert!(matches!(
+        actor.begin(task, None, "compact", &compact).await,
+        Ok(Begin::Existing(receipt)) if receipt.status == "native_accepted"
+    ));
+    assert_eq!(actor.tasks["native-1"].history_generation, generation);
+    actor.close_native().await;
 }
 
 #[tokio::test]

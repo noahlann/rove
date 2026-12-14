@@ -222,11 +222,7 @@ impl Actor {
                 answer.as_ref().map(|(_,text,trimmed)|(text.as_str(), *trimmed))))
             .await
             .map_err(|error| error.to_string())?;
-        self.store.desktop_notice(&notice);
-        let frame: axum::extract::ws::Utf8Bytes =
-            json!({"type":"notification","notification":notice})
-                .to_string()
-                .into();
+        let frame = self.store.notification_frame(&notice);
         let _ = self.updates.send(Arc::new(Update {
             task_id: id.into(),
             summary: true,

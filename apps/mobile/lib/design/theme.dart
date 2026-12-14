@@ -40,6 +40,14 @@ abstract final class RoveTheme {
         );
     final base = ThemeData(
       useMaterial3: true,
+      pageTransitionsTheme: PageTransitionsTheme(
+        builders: {
+          ...const PageTransitionsTheme().builders,
+          for (final platform in TargetPlatform.values)
+            if (platform.name == 'ohos' || platform == TargetPlatform.android)
+              platform: const FadeForwardsPageTransitionsBuilder(),
+        },
+      ),
       fontFamily: kIsWeb ? 'RoveText' : null,
       fontFamilyFallback: kIsWeb ? const ['RoveCjk', 'RoveText'] : null,
       brightness: brightness,

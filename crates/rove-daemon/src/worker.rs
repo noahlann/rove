@@ -21,6 +21,7 @@ pub struct StoreHandle {
     updates: broadcast::Sender<Arc<LiveUpdate>>,
     pub(crate) workbench: broadcast::Sender<Arc<crate::codex::Update>>,
     pub(crate) desktop: broadcast::Sender<(String,i64)>,
+    pub(crate) notice_sound: watch::Sender<bool>,
     pub(crate) push: Option<Arc<crate::push::PushKit>>,
     pub(crate) prompts: Arc<crate::permissions::Prompts>,
     pub(crate) shutdown: watch::Sender<bool>,
@@ -66,11 +67,15 @@ impl StoreHandle {
                             Err(error) => return Err(error),
                         }
                     }
-                    Ok(store)
+                    let sound = store.setting("notification_preferences")?
+                        .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+                        .and_then(|p| p["notify_sound"].as_bool())
+                        .unwrap_or(true);
+                    Ok((store, sound))
                 });
                 match result {
-                    Ok(mut store) => {
-                        if ready_tx.send(Ok(())).is_err() {
+                    Ok((mut store, sound)) => {
+                        if ready_tx.send(Ok(sound)).is_err() {
                             return;
                         }
                         while let Some(job) = receiver.blocking_recv() {
@@ -82,7 +87,7 @@ impl StoreHandle {
                     }
                 }
             })?;
-        ready_rx
+        let sound = ready_rx
             .await
             .map_err(|_| anyhow::anyhow!("database worker ended during startup"))?
             .map_err(anyhow::Error::msg)?;
@@ -92,6 +97,7 @@ impl StoreHandle {
             root,
             workbench: broadcast::channel(32).0,
             desktop: broadcast::channel(16).0,
+            notice_sound: watch::channel(sound).0,
             push: crate::push::PushKit::load()?.map(Arc::new),
             prompts: Default::default(),
             sender,
@@ -100,12 +106,15 @@ impl StoreHandle {
         })
     }
 
-    pub(crate) fn desktop_notice(&self, notice: &rove_store::WebNotification) {
+    pub(crate) fn notification_frame(&self, notice: &rove_store::WebNotification) -> Utf8Bytes {
         let id = &notice.id;
         let ready = notice.created_at_ms.saturating_add(if notice.status == "open" {0} else {2000});
         if self.desktop.receiver_count() > 0 && id.len() <= 4096 {
             let _ = self.desktop.send((id.to_owned(),ready));
         }
+        let mut frame = serde_json::json!({"type":"notification","notification":notice});
+        frame["notification"]["notify_sound"] = (*self.notice_sound.borrow()).into();
+        frame.to_string().into()
     }
 
     pub(crate) async fn run<T, F>(&self, operation: F) -> Result<T, ApiError>

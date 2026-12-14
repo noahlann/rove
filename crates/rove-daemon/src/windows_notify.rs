@@ -48,8 +48,13 @@ fn message(n: &WebNotification, prefs: &Value, address: SocketAddr, now: i64) ->
     labels.extend(n.result_title.as_deref());
     let title = xml_text(&labels.join(" · "));
     let text = xml_text(n.summary.as_deref().unwrap_or_else(||notice_text(&n.kind)));
+    let audio = if prefs["notify_sound"] == false {
+        r#"<audio silent="true"/>"#
+    } else {
+        r#"<audio src="ms-winsoundevent:Notification.Default"/>"#
+    };
     Some(format!(
-        r#"<toast{action}><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text></binding></visual></toast>"#
+        r#"<toast{action}><visual><binding template="ToastGeneric"><text>{title}</text><text>{text}</text></binding></visual>{audio}</toast>"#
     ))
 }
 
@@ -172,6 +177,9 @@ mod tests {
         };
         let addr = "127.0.0.1:4783".parse().unwrap();
         let xml = message(&n, &Value::Null, addr, 6).unwrap();
+        assert!(xml.contains("ms-winsoundevent:Notification.Default"));
+        let muted = message(&n, &json!({"notify_sound":false}), addr, 6).unwrap();
+        assert!(muted.contains(r#"<audio silent="true"/>"#) && !muted.contains("ms-winsoundevent"));
         assert!(xml.contains("http://127.0.0.1:4783/#notice="));
         assert!(!xml.contains("private") && !xml.contains("not-a-route"));
         assert!(message(&n, &json!({"notify_waiting":false}), addr, 6).is_none());

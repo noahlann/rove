@@ -13,6 +13,7 @@ pub struct PushJob {
     pub expires: i64,
     pub attempt: i64,
     pub preview: bool,
+    pub sound: bool,
     pub provider: Option<String>,
     pub workspace: Option<String>,
     pub summary: Option<String>,
@@ -36,6 +37,7 @@ mod tests {
         let n = store.save_hook("key", "e1", &input, 10).unwrap().unwrap();
         assert!(store.save_hook("key", "e1", &input, 11).unwrap().is_none());
         let a = store.claim_push(12).unwrap().unwrap();
+        assert!(a.sound);
         assert_eq!(a.device, "alice");
         let detail = store.notice_detail(&a.route, true).unwrap();
         assert_eq!(n.route.as_deref(), Some(a.route.as_str()));
@@ -46,7 +48,9 @@ mod tests {
         store.finish_push(&a, Some("503"), true, false, 12).unwrap();
         store.finish_push(&b, None, false, false, 12).unwrap();
         assert!(store.claim_push(5011).unwrap().is_none());
+        store.save_setting("notification_preferences", r#"{"notify_sound":false}"#).unwrap();
         let again = store.claim_push(5012).unwrap().unwrap();
+        assert!(!again.sound);
         assert_eq!((again.device.as_str(), again.attempt), ("alice", 2));
         store
             .set_push("alice", Some(("new", b"new-token")), None)
@@ -245,7 +249,8 @@ impl Store {
                 ORDER BY j.next_ms,j.id,j.device LIMIT 1",[now],|r|Ok((PushJob{
                     id:r.get(0)?,device:r.get(1)?,fingerprint:r.get(2)?,ciphertext:r.get(3)?,route:r.get(4)?,
                     machine:machine.clone(),kind:r.get(5)?,expires:r.get(6)?,attempt:r.get::<_,i64>(7)?+1,
-                    preview:r.get(10)?,provider:r.get(11)?,workspace:r.get(12)?,summary:r.get(13)?
+                    preview:r.get(10)?,provider:r.get(11)?,workspace:r.get(12)?,summary:r.get(13)?,
+                    sound:prefs["notify_sound"] != false
                 },r.get::<_,String>(8)?,r.get::<_,bool>(9)?))).optional()?;
             let Some((item, status, read)) = row else { break };
             let pref = if status == "open" {

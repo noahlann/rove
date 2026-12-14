@@ -59,14 +59,19 @@ probe.close();
 await once(probe, 'close');
 mkdirSync(data,{recursive:true});
 const token = randomBytes(32).toString('hex');
-// Read only the service account path. The emulator must never select production.
+// Emulator launches must not inherit desktop production delivery.
 const pushFile = resolve(homedir(), '.config/rove/push.env');
-const account = process.env.ROVE_HUAWEI_SERVICE_ACCOUNT ??
-  (existsSync(pushFile) ? parseEnv(readFileSync(pushFile, 'utf8')).ROVE_HUAWEI_SERVICE_ACCOUNT : undefined);
-const env = { ...process.env, ROVE_PUSH_MODE:'test' };
+const pushSettings = existsSync(pushFile) ? parseEnv(readFileSync(pushFile, 'utf8')) : {};
+const account = process.env.ROVE_HUAWEI_SERVICE_ACCOUNT ?? pushSettings.ROVE_HUAWEI_SERVICE_ACCOUNT;
+const pushMode = emulator ? 'test' : (process.env.ROVE_PUSH_MODE ?? pushSettings.ROVE_PUSH_MODE ?? 'test');
+const env = { ...process.env, ROVE_PUSH_MODE:pushMode };
 if(desktop) env.ROVE_WINDOWS_NOTIFY ??= '1';
-if (account && !process.argv.includes('--no-push')) env.ROVE_HUAWEI_SERVICE_ACCOUNT = account;
-else delete env.ROVE_HUAWEI_SERVICE_ACCOUNT;
+if(desktop) env.ROVE_CODEX_AUDIO ??= localConfig.ROVE_CODEX_AUDIO ?? '0';
+if (account && !process.argv.includes('--no-push')) {
+  if (!['test','production'].includes(pushMode)) throw new Error('Use test or production for ROVE_PUSH_MODE');
+  env.ROVE_HUAWEI_SERVICE_ACCOUNT = account;
+  env.ROVE_PUSH_CATEGORY ??= pushSettings.ROVE_PUSH_CATEGORY ?? 'WORK';
+} else delete env.ROVE_HUAWEI_SERVICE_ACCOUNT;
 const child = spawn(binary,['--codex'],{cwd:root,stdio:['ignore','inherit','inherit'],env:{
   ...env, ROVE_TOKEN:token,ROVE_LISTEN:address,ROVE_DATABASE:resolve(data,'rove.db'),
   ROVE_WORKSPACE_ROOT:resolve(process.env.ROVE_WORKSPACE_ROOT || root)
@@ -103,10 +108,15 @@ try {
   if(env.ROVE_HUAWEI_SERVICE_ACCOUNT) {
     const r=await fetch(base+'/v1/push/device',{headers,redirect:'error',signal:AbortSignal.timeout(3000)});
     const push=r.ok && await r.json();
-    if(!push.configured || push.test!==true) throw new Error('Push Kit test configuration not loaded');
-    console.log('Push Kit: test configuration loaded (device registration and delivery not verified)');
+    if(!push.configured || push.test!==(pushMode==='test')) throw new Error('Push Kit mode mismatch: expected '+pushMode);
+    console.log('Push Kit: '+pushMode+' | requested category: '+(push.requested_category ?? 'unknown (update daemon)')+' | entitlement and delivery not verified');
   }
   if(desktop){
+    const voice=await fetch(base+'/v1/voice',{headers,redirect:'error',signal:AbortSignal.timeout(3000)});
+    if(voice.ok){
+      const info=await voice.json();
+      console.log('Codex audio: '+(info.codex_audio_opt_in?'experimental (model support not verified)':'off'));
+    }
     console.log('Rove '+base+' | '+(publicOrigin ?? 'No phone pairing origin configured')+' | Ctrl+C to stop');
     if(process.env.WSL_DISTRO_NAME){
       let ready=false;
@@ -122,11 +132,46 @@ try {
     if(process.stdin.isTTY && process.stdout.isTTY){
       console.log('Enter qr for read-only pairing, control for interactive pairing, clear to hide, or quit.');
       console.log('Enter workspace /absolute/path to register a project directory on this computer.');
+      console.log('Enter sound to check notification sound, sound on or sound off to change it for all devices.');
+      console.log('Enter push for recent Huawei test request IDs (not delivery receipts).');
+      let pushPending=false;
+      let soundPending=false;
       consoleInput=createInterface({input:process.stdin,output:process.stdout});
       consoleInput.on('SIGINT',stop);
       consoleInput.on('line',async value=>{
         if(value==='quit')return stop();
         if(value==='clear')return hideCode();
+        if(value==='push'){
+          if(pushPending)return;
+          pushPending=true;
+          try {
+            const r=await fetch(base+'/v1/push/test-requests',{headers,redirect:'error',signal:AbortSignal.timeout(3000)});
+            if(!r.ok)throw Error('HTTP '+r.status);
+            const {items}=await r.json();
+            if(!items.length)console.log('No Huawei test request IDs recorded in the last 72 hours.');
+            for(const item of items.slice(0,12)){
+              console.log(new Date(item.at_ms).toLocaleString()+' | device '+item.device+' | '+item.code+' | requestId '+item.request_id);
+            }
+          } catch(error){console.error('Push diagnostics unavailable: '+error.message);}
+          finally {pushPending=false;}
+          return;
+        }
+        if(['sound','sound on','sound off'].includes(value)){
+          if(soundPending)return console.error('A notification sound request is already in progress.');
+          soundPending=true;
+          try {
+            const change=value!=='sound';
+            const r=await fetch(base+'/v1/settings',{
+              headers,method:change?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(3000),
+              body:change?JSON.stringify({notify_sound:value==='sound on'}):undefined
+            });
+            const enabled=r.ok ? (await r.json()).notifications?.notify_sound : undefined;
+            if(typeof enabled!=='boolean')throw Error('Check the daemon version.');
+            console.log('Notification sound: '+(enabled?'on':'off')+' (subject to device settings)');
+          } catch(error){console.error('Notification sound unavailable: '+error.message);}
+          finally {soundPending=false;}
+          return;
+        }
         if(value.startsWith('workspace ')){
           const path=value.slice(10).trim();
           if(!path.startsWith('/'))return console.error('Use an absolute WSL path.');

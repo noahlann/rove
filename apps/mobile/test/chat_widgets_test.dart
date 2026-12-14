@@ -11,6 +11,7 @@ import 'package:rove/domain/view_models.dart';
 import 'package:rove/design/theme.dart';
 import 'package:rove/features/live/rich_content.dart';
 import 'package:rove/features/live/task_page.dart';
+import 'package:rove/features/live/voice.dart';
 import 'package:rove/features/live/transcript.dart';
 import 'package:rove/features/live/home.dart';
 import 'package:rove/features/live/terminal_page.dart';
@@ -31,6 +32,7 @@ class _Transport extends RoveTransport {
   _Transport() : super('http://127.0.0.1:4786', 'fixture-token-123456');
   final completion = Completer<Json>();
   final submitted = <Json>[];
+  String? lastCommand;
   @override
   Future<Json> request(
     String path, {
@@ -38,8 +40,69 @@ class _Transport extends RoveTransport {
     String method = 'GET',
     Uint8List? bytes,
   }) {
+    lastCommand = path;
     submitted.add(body!);
     return completion.future;
+  }
+}
+
+class _PushTransport extends _Transport {
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) async {
+    expect(path, '/v1/push/device');
+    return {
+      'configured': true,
+      'enabled': true,
+      'paired': true,
+      'test': true,
+      'requested_category': 'WORK',
+    };
+  }
+}
+
+class _HomeTransport extends _PushTransport {
+  int reloads = 0;
+  final searches = <Uri>[];
+  Completer<Json>? delayedHistory;
+
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) async {
+    final uri = Uri.parse(path);
+    if (uri.path == '/v1/notifications') {
+      reloads++;
+      return {'items': []};
+    }
+    if (uri.path == '/v1/workbench/history') {
+      searches.add(uri);
+      if (delayedHistory != null) return delayedHistory!.future;
+      return {'items': []};
+    }
+    return super.request(path, body: body, method: method, bytes: bytes);
+  }
+}
+
+class _HistoryTransport extends _Transport {
+  final requests = <(Uri, Completer<Json>)>[];
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) {
+    final page = Completer<Json>();
+    requests.add((Uri.parse(path), page));
+    return page.future;
   }
 }
 
@@ -152,7 +215,577 @@ class _Terminals extends _Transport {
   }
 }
 
+class _VoiceTransport extends _Transport {
+  int uploads = 0;
+  bool fail = false;
+  @override
+  Future<Json> request(
+    String path, {
+    Json? body,
+    String method = 'GET',
+    Uint8List? bytes,
+  }) async {
+    if (path == '/v1/voice') return {'transcription': true};
+    if (path == '/v1/tasks/thread/messages') {
+      submitted.add(body!);
+      return {'status': 'native_accepted'};
+    }
+    if (path.startsWith('/v1/notifications/')) {
+      return {
+        'task_id': 'thread',
+        'runtime_epoch': 'epoch',
+        'history_generation': 'g',
+        'turn_id': path.split('/').last,
+        'answer': '这轮的结果',
+      };
+    }
+    if (path == '/v1/voice/transcribe') {
+      uploads++;
+      expect(method, 'POST');
+      expect(bytes!.length, 684);
+      expect(ascii.decode(bytes.sublist(0, 4)), 'RIFF');
+      if (fail) throw const ApiFailure('offline');
+      return {'text': '修复 Flutter'};
+    }
+    throw StateError('unexpected request $path');
+  }
+}
+
 void main() {
+  Future<_HomeTransport> openHome(
+    WidgetTester tester, {
+    bool pending = false,
+  }) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 820);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final transport = _HomeTransport();
+    final c = controller(transport)
+      ..selected = null
+      ..task = null;
+    for (var i = 0; i < 32; i++) {
+      c.tasks.add({
+        'id': 'task-$i',
+        'title': 'Session $i',
+        'status': i.isEven ? 'running' : 'idle',
+        'pending_count': pending && i == 0 ? 1 : 0,
+      });
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LiveHome(controller: c, onToggleTheme: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return transport;
+  }
+
+  Future<void> swipe(WidgetTester tester, double dx, {Finder? from}) async {
+    await tester.drag(from ?? find.byType(PageView), Offset(dx, 0));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'home tabs: thumb follows held drag and reversal before loading',
+    (tester) async {
+      final transport = await openHome(tester);
+      final pager = find.byType(PageView);
+      final thumb = find.byKey(const ValueKey('segment-indicator'));
+      final controller = tester.widget<PageView>(pager).controller!;
+      final start = tester.getCenter(thumb).dx;
+      final step = tester.getSize(thumb).width;
+      void checkThumb() {
+        expect(
+          tester.getCenter(thumb).dx,
+          closeTo(start + step * controller.page!, 0.5),
+        );
+      }
+
+      final drag = await tester.startGesture(tester.getCenter(pager));
+      await drag.moveBy(const Offset(-30, 0));
+      await drag.moveBy(const Offset(-110, 0));
+      await tester.pump();
+      expect(controller.page, inExclusiveRange(0.1, 0.5));
+      checkThumb();
+      await drag.moveBy(const Offset(-140, 0));
+      await tester.pump();
+      expect(controller.page, greaterThan(0.5));
+      checkThumb();
+      expect(transport.searches, isEmpty);
+      await drag.moveBy(const Offset(270, 0));
+      await tester.pump();
+      checkThumb();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(transport.searches, isEmpty);
+      expect(tester.getCenter(thumb).dx, closeTo(start, 0.5));
+    },
+  );
+
+  testWidgets('home tabs: a slow history response cannot hold the selection', (
+    tester,
+  ) async {
+    final transport = await openHome(tester);
+    final history = transport.delayedHistory = Completer<Json>();
+    final thumb = find.byKey(const ValueKey('segment-indicator'));
+    final start = tester.getCenter(thumb).dx;
+    final step = tester.getSize(thumb).width;
+    await tester.tap(find.text('历史'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(tester.getCenter(thumb).dx, inExclusiveRange(start, start + step));
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pump();
+    expect(transport.searches, hasLength(1));
+    expect(tester.getCenter(thumb).dx, closeTo(start + step, 0.5));
+    expect(history.isCompleted, isFalse);
+    await tester.tap(find.text('当前'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(tester.getCenter(thumb).dx, closeTo(start, 0.5));
+    history.complete({'items': []});
+    await tester.pumpAndSettle();
+    expect(find.text('最近会话'), findsOneWidget);
+    expect(tester.getCenter(thumb).dx, closeTo(start, 0.5));
+  });
+
+  testWidgets('home tabs: navigation follows the boundary before finger up', (
+    tester,
+  ) async {
+    final transport = await openHome(tester);
+    await tester.tap(find.text('归档'));
+    await tester.pumpAndSettle();
+    expect(transport.searches, hasLength(1));
+    expect(transport.searches.single.queryParameters['archived'], 'true');
+    final drag = await tester.startGesture(
+      tester.getCenter(find.byType(PageView)),
+    );
+    await drag.moveBy(const Offset(-30, 0));
+    await drag.moveBy(const Offset(-245, 0));
+    await tester.pump();
+    int tab() =>
+        tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex;
+    expect(tab(), 1);
+    expect(transport.reloads, 0);
+    await drag.moveBy(const Offset(260, 0));
+    await tester.pump();
+    expect(tab(), 0);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(transport.reloads, 0);
+    expect(transport.searches, hasLength(1));
+  });
+
+  testWidgets('home tabs: body swipes, cancelled drags and cross-page taps', (
+    tester,
+  ) async {
+    final transport = await openHome(tester);
+    int tab() =>
+        tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex;
+    await swipe(tester, -64);
+    expect(tab(), 0);
+    expect(transport.searches, isEmpty);
+    await swipe(tester, -285);
+    expect(tab(), 0);
+    expect(find.text('历史会话'), findsOneWidget);
+    await swipe(tester, -285);
+    expect(tab(), 0);
+    expect(find.text('已归档'), findsOneWidget);
+    expect(transport.searches, hasLength(2));
+    expect(transport.reloads, 0);
+    await swipe(tester, -285);
+    expect(tab(), 1);
+    expect(find.text('当前没有待处理事项'), findsOneWidget);
+    await swipe(tester, -285);
+    expect(tab(), 1);
+    expect(find.text('暂无通知'), findsOneWidget);
+    expect(transport.reloads, 1);
+    await swipe(tester, -285);
+    expect(tab(), 2);
+    expect(find.text('我的电脑'), findsOneWidget);
+    await tester.tap(find.text('会话'));
+    await tester.pumpAndSettle();
+    expect(tab(), 0);
+    expect(find.text('已归档'), findsOneWidget);
+    expect(transport.reloads, 1);
+    await tester.tap(find.text('电脑'));
+    await tester.pumpAndSettle();
+    expect(tab(), 2);
+    await swipe(tester, 285);
+    expect(tab(), 1);
+    expect(find.text('暂无通知'), findsOneWidget);
+    expect(transport.reloads, 2);
+    await swipe(tester, 285);
+    expect(tab(), 1);
+    expect(find.text('当前没有待处理事项'), findsOneWidget);
+    await swipe(tester, 285);
+    expect(tab(), 0);
+    expect(find.text('已归档'), findsOneWidget);
+    await swipe(tester, 285);
+    expect(find.text('历史会话'), findsOneWidget);
+    await swipe(tester, 285);
+    expect(find.text('最近会话'), findsOneWidget);
+    expect(tab(), 0);
+  });
+
+  testWidgets('home tabs: vertical scroll, filters and search survive swipes', (
+    tester,
+  ) async {
+    await openHome(tester);
+    await tester.tap(find.byTooltip('筛选会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('执行中').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('搜索会话'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Session');
+    await tester.pumpAndSettle();
+    final list = find.byKey(const PageStorageKey('sessions-live'));
+    final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
+    double offset() =>
+        tester.state<ScrollableState>(scroll.first).position.pixels;
+    await tester.drag(list, const Offset(8, -345));
+    await tester.pumpAndSettle();
+    final before = offset();
+    expect(before, greaterThan(250));
+    await swipe(tester, -280);
+    await swipe(tester, 280);
+    expect(offset(), closeTo(before, 1));
+    await tester.tap(find.text('电脑'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('会话'));
+    await tester.pumpAndSettle();
+    expect(offset(), closeTo(before, 1));
+    final search = tester.widget<TextField>(find.byType(TextField));
+    expect(search.controller!.text, 'Session');
+    expect(search.focusNode!.hasFocus, isFalse);
+    await swipe(tester, -120, from: find.text('历史'));
+    await tester.tap(find.text('当前'));
+    await tester.pumpAndSettle();
+    expect(offset(), closeTo(before, 1));
+    await tester.drag(list, const Offset(0, 345));
+    await tester.pumpAndSettle();
+    expect(find.text('执行中'), findsOneWidget);
+    expect(find.text('Session 1'), findsNothing);
+  });
+
+  testWidgets(
+    'home tabs: segment drags cross groups only at boundaries and card targets requests',
+    (tester) async {
+      final transport = await openHome(tester, pending: true);
+      await swipe(tester, -100, from: find.text('历史'));
+      expect(find.text('历史会话'), findsOneWidget);
+      await swipe(tester, -100, from: find.text('历史'));
+      expect(find.text('已归档'), findsOneWidget);
+      expect(transport.searches.last.queryParameters['archived'], 'true');
+      await swipe(tester, -100, from: find.text('历史'));
+      expect(transport.searches, hasLength(2));
+      expect(find.text('1 项请求'), findsOneWidget);
+      expect(transport.reloads, 1);
+      await swipe(tester, 100, from: find.text('请求 · 1'));
+      expect(find.text('已归档'), findsOneWidget);
+      await swipe(tester, 100, from: find.text('历史'));
+      expect(find.text('历史会话'), findsOneWidget);
+      await tester.tap(find.text('当前'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('有工作需要你处理'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 项请求'), findsOneWidget);
+      await swipe(tester, -100, from: find.text('通知'));
+      expect(find.text('暂无通知'), findsOneWidget);
+      await swipe(tester, 100, from: find.text('请求 · 1'));
+      expect(find.text('1 项请求'), findsOneWidget);
+      expect(transport.reloads, 2);
+    },
+  );
+
+  testWidgets('home tabs: landscape search with an open keyboard', (
+    tester,
+  ) async {
+    await openHome(tester);
+    await tester.tap(find.byTooltip('搜索会话'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Session');
+    tester.view.physicalSize = const Size(820, 390);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 210);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final list = find.byKey(const PageStorageKey('sessions-live'));
+    expect(tester.getSize(list).height, greaterThan(48));
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'Session',
+    );
+  });
+
+  testWidgets('home tabs: resize to rail and back preserves selected page', (
+    tester,
+  ) async {
+    await openHome(tester);
+    await tester.tap(find.text('待处理'));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(1040, 780);
+    await tester.pumpAndSettle();
+    int rail() => tester
+        .widget<NavigationRail>(find.byType(NavigationRail))
+        .selectedIndex!;
+    expect(rail(), 1);
+    expect(find.text('暂无通知'), findsOneWidget);
+    await swipe(tester, -660);
+    expect(rail(), 2);
+    await tester.tap(find.text('会话'));
+    await tester.pumpAndSettle();
+    expect(rail(), 0);
+    tester.view.physicalSize = const Size(390, 820);
+    await tester.pumpAndSettle();
+    expect(find.text('最近会话'), findsOneWidget);
+  });
+
+  testWidgets(
+    'voice dialogue fences spoken results even when HTTP precedes turn update',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const channel = MethodChannel('com.lan.rove/voice');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final spoken = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'capabilities') return 'harmony';
+        if (call.method == 'finish') return {'text': '说一句'};
+        if (call.method == 'speak') spoken.add(call.arguments['text']);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final transport = _VoiceTransport();
+      final c = controller(transport);
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      await tester.tap(find.byTooltip('语音输入'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('对话朗读'));
+      await tester.tap(find.text('结束录音'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('插入草稿'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('退出语音对话'), findsOneWidget);
+      expect(transport.submitted, isEmpty);
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(transport.submitted, hasLength(1));
+      c.task!['turn_id'] = 'now';
+      for (final turn in ['old', 'now', 'now']) {
+        c.notifications.insert(0, {
+          'id': turn,
+          'kind': 'completed',
+          'task_id': 'thread',
+          'runtime_epoch': 'epoch',
+        });
+        c.noticeRead(turn);
+        await tester.pumpAndSettle();
+        expect(spoken, turn == 'old' ? isEmpty : ['这轮的结果']);
+      }
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+  test('speech preserves selection, Unicode limits and technical tokens', () {
+    const old = TextEditingValue(
+      text: '前后',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    expect(insertSpeech(old, '补', 9).text, '前补后');
+    expect(() => insertSpeech(old, '补', 8), throwsStateError);
+    expect(
+      () => insertSpeech(
+        old.copyWith(composing: const TextRange(start: 0, end: 1)),
+        '补',
+        9,
+      ),
+      throwsStateError,
+    );
+    expect(
+      mergeTerms('看 git hub 和 flutter', '看 GitHub 和 flutter'),
+      '看 GitHub 和 Flutter',
+    );
+    expect(mergeTerms('参数 12', '参数 21'), isNull);
+    expect(mergeTerms('/tmp/rust', '/tmp/Rust'), isNull);
+    expect(() => voiceWav(Uint8List(1920002)), throwsFormatException);
+    expect(() => voiceWav(Uint8List(3)), throwsFormatException);
+  });
+
+  for (final fail in [false, true]) {
+    testWidgets(
+      'voice enhancement retains local draft without sending, failure=$fail',
+      (tester) async {
+        tester.view.physicalSize = const Size(340, 740);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        const voice = MethodChannel('com.lan.rove/voice');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          voice,
+          (call) async => switch (call.method) {
+            'capabilities' => 'harmony',
+            'finish' => {'text': '修复本机', 'pcm': Uint8List(640)},
+            _ => null,
+          },
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(voice, null));
+        final transport = _VoiceTransport()..fail = fail;
+        final c = controller(transport);
+        await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+        await tester.enterText(find.byType(TextField).last, '先');
+        await tester.pump();
+        await tester.tap(find.byTooltip('语音输入'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('结束录音'));
+        await tester.pumpAndSettle();
+        expect(transport.uploads, 0);
+        await tester.tap(find.text('上传电脑增强'));
+        await tester.pumpAndSettle();
+        expect(transport.uploads, 1);
+        if (!fail) {
+          await tester.tap(find.text('电脑'));
+          await tester.pumpAndSettle();
+        } else {
+          expect(find.textContaining('增强失败'), findsOneWidget);
+        }
+        await tester.tap(find.text('插入草稿'));
+        await tester.pumpAndSettle();
+        expect(
+          c.drafts['thread']!.last['text'],
+          fail ? '先修复本机' : '先修复 Flutter',
+        );
+        expect(c.sending, false);
+        await tester.pumpWidget(const SizedBox());
+        c.dispose();
+      },
+    );
+  }
+  testWidgets('Rove shows requested class and refreshes the OS banner switch', (
+    tester,
+  ) async {
+    const channel = MethodChannel('com.lan.rove/platform');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    bool? banner = false;
+    var settingsOpened = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'notificationPresentation':
+          return {if (banner != null) 'banner': banner, 'sound': true};
+        case 'openNotificationSettings':
+          settingsOpened++;
+          banner = settingsOpened == 1 ? true : null;
+          return null;
+        case 'registerPush':
+          return 'fixture';
+        case 'notificationEnabled':
+          return true;
+        case 'localAlerts':
+        case 'toolSheets':
+          return false;
+        case 'consumeLaunchRequest':
+          return null;
+        default:
+          fail('Unexpected method: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final c = controller(_PushTransport())
+      ..selected = null
+      ..task = null;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LiveHome(controller: c, onToggleTheme: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('电脑'));
+    await tester.pumpAndSettle();
+    final settings = find.text('系统通知与铃声');
+    await tester.drag(find.byType(ListView).last, const Offset(0, -500));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请求类别：工作事项'), findsOneWidget);
+    expect(find.text('铃声已开启 · 横幅已关闭'), findsOneWidget);
+    await tester.tap(settings);
+    await tester.pumpAndSettle();
+    expect(find.text('铃声已开启 · 横幅已开启'), findsOneWidget);
+    await tester.tap(settings);
+    await tester.pumpAndSettle();
+    expect(find.text('铃声已开启'), findsOneWidget);
+    expect(settingsOpened, 2);
+  });
+
+  testWidgets(
+    'online alerts respect mute, cancellation, reads and Push Kit ownership',
+    (tester) async {
+      const channel = MethodChannel('com.lan.rove/platform');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <Map>[];
+      bool pushSupported = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'notificationPresentation':
+            return {'pushSupported': pushSupported, 'sound': false};
+          case 'localNotice':
+            calls.add(call.arguments as Map);
+            return null;
+          case 'registerPush':
+            return 'fixture';
+          case 'localAlerts':
+          case 'notificationEnabled':
+            return true;
+          case 'toolSheets':
+            return false;
+          case 'consumeLaunchRequest':
+            return null;
+          default:
+            fail('Unexpected method: ${call.method}');
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      for (final push in [false, true]) {
+        pushSupported = push;
+        calls.clear();
+        final c = controller(_PushTransport())
+          ..selected = null
+          ..task = null;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: LiveHome(controller: c, onToggleTheme: () {}),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final notice = {
+          'route': 'a' * 32,
+          'kind': 'attention',
+          'status': 'open',
+        };
+        for (final event in [
+          notice,
+          {...notice, 'notify_sound': false},
+          {...notice, 'read_at_ms': 1},
+          {...notice, 'status': 'resolved'},
+        ]) {
+          c.onNotice!(event);
+          await tester.pumpAndSettle();
+        }
+        if (push) {
+          expect(calls, isEmpty);
+        } else {
+          expect(calls, hasLength(3));
+          expect(calls[0]['sound'], true);
+          expect(calls[1]['sound'], false);
+          expect(calls[2]['cancel'], true);
+        }
+        await tester.pumpWidget(const SizedBox());
+      }
+    },
+  );
+
   testWidgets(
     'steady chat: expanding a tool and a later command preserve its location',
     (tester) async {
@@ -192,6 +825,222 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  Json historyRow(String id) => {
+    'id': id,
+    'kind': 'assistant',
+    'text': id,
+    'status': 'running',
+  };
+
+  Future<(_HistoryTransport, RoveController, ScrollController)> openHistory(
+    WidgetTester tester,
+  ) async {
+    final transport = _HistoryTransport();
+    final c = controller(transport);
+    addTearDown(c.dispose);
+    c.task!['history_cursor'] = 'page+a/1';
+    for (int i = 0; i < 25; i++) {
+      final id = 'live-$i';
+      c.itemIds.add(id);
+      c.items[id] = ValueNotifier(historyRow(id));
+    }
+    await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+    await tester.pumpAndSettle();
+    final scroll = tester.widget<Transcript>(find.byType(Transcript)).scroll!;
+    scroll.jumpTo(scroll.position.minScrollExtent);
+    await tester.pumpAndSettle();
+    return (transport, c, scroll);
+  }
+
+  testWidgets(
+    'inline history: preserves reader position, draft, live tail and order across pages',
+    (tester) async {
+      final (transport, c, scroll) = await openHistory(tester);
+      final editor = find.byKey(const ValueKey('chat-editor'));
+      await tester.enterText(editor, '未发送的草稿');
+      await tester.pumpAndSettle();
+      final earlier = find.text('更早的记录');
+      final live = find.byKey(const ValueKey('live-0'));
+      final before = tester.getTopLeft(live).dy;
+      await tester.tap(earlier);
+      await tester.tap(earlier);
+      await tester.pump();
+      final (url, first) = transport.requests.single;
+      expect(url.path, '/v1/tasks/thread/history');
+      expect(url.queryParameters['cursor'], 'page+a/1');
+      expect(tester.getTopLeft(live).dy, closeTo(before, .5));
+      first.complete({
+        'items': [
+          for (int i = 0; i < 23; i++) historyRow('prior-$i'),
+          historyRow('live-0'),
+        ],
+        'next_cursor': 'second',
+      });
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(live).dy, closeTo(before, .5));
+      expect(find.byType(TaskPage), findsOneWidget);
+      expect(tester.widget<TextField>(editor).controller!.text, '未发送的草稿');
+      expect(tester.widget<TextField>(editor).focusNode!.hasFocus, isTrue);
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('prior-22'))).dy,
+        lessThan(before),
+      );
+      scroll.jumpTo(scroll.position.minScrollExtent);
+      await tester.pumpAndSettle();
+      final prior = find.byKey(const ValueKey('prior-0'));
+      final y = tester.getTopLeft(prior).dy;
+      await tester.tap(earlier);
+      await tester.pump();
+      expect(transport.requests.last.$1.queryParameters['cursor'], 'second');
+      transport.requests.last.$2.complete({
+        'items': [historyRow('oldest'), historyRow('prior-0')],
+      });
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(prior).dy, closeTo(y, .5));
+      c.itemIds.add('new-tail');
+      c.items['new-tail'] = ValueNotifier(historyRow('new-tail'));
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(prior).dy, closeTo(y, .5));
+      scroll.jumpTo(scroll.position.minScrollExtent);
+      await tester.pumpAndSettle();
+      expect(find.text('已到最早记录'), findsOneWidget);
+      expect(find.text('更早的记录'), findsNothing);
+      expect(c.itemIds, hasLength(26));
+      await tester.tap(find.text('最新输出'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('new-tail')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'inline history: file changes expand in place above live messages',
+    (tester) async {
+      final (transport, _, scroll) = await openHistory(tester);
+      await tester.tap(find.text('更早的记录'));
+      await tester.pump();
+      transport.requests.single.$2.complete({
+        'items': [
+          {
+            'id': 'older-file',
+            'kind': 'file',
+            'status': 'completed',
+            'changes': [
+              {
+                'path': 'test.dart',
+                'kind': 'update',
+                'diff': '+change\n' * 100,
+              },
+            ],
+          },
+          historyRow('last-old'),
+        ],
+      });
+      await tester.pumpAndSettle();
+      scroll.jumpTo(scroll.position.minScrollExtent);
+      await tester.pumpAndSettle();
+      final header = find.text('文件修改');
+      final before = tester.getTopLeft(header).dy;
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(find.byType(DiffBlock), findsOneWidget);
+      expect(tester.getTopLeft(header).dy, closeTo(before, .5));
+      await tester.tap(header);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(header).dy, closeTo(before, .5));
+    },
+  );
+
+  testWidgets(
+    'inline history: crossing the page window keeps the last heading and can page back',
+    (tester) async {
+      final (transport, _, scroll) = await openHistory(tester);
+      for (int i = 0; i < 9; i++) {
+        scroll.jumpTo(scroll.position.minScrollExtent);
+        await tester.pumpAndSettle();
+        final anchor = find.byKey(
+          ValueKey(i == 0 ? 'live-0' : 'page-${i - 1}-0'),
+        );
+        final before = tester.getTopLeft(anchor).dy;
+        await tester.tap(find.text('更早的记录'));
+        await tester.pump();
+        transport.requests.last.$2.complete({
+          'items': [for (int j = 0; j < 12; j++) historyRow('page-$i-$j')],
+          'next_cursor': 'next-$i',
+        });
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(anchor).dy,
+          closeTo(before, .5),
+          reason: 'page $i',
+        );
+      }
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('加载较新的记录'));
+      await tester.pump();
+      expect(transport.requests.last.$1.queryParameters['cursor'], 'page+a/1');
+      transport.requests.last.$2.complete({
+        'items': [historyRow('restored')],
+      });
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('restored')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'inline history: a replacement cursor invalidates the pending page',
+    (tester) async {
+      final (transport, c, _) = await openHistory(tester);
+      await tester.tap(find.text('更早的记录'));
+      await tester.pump();
+      c.task!['history_cursor'] = 'new-start';
+      c.leaveNotification();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('更早的记录'));
+      await tester.pump();
+      expect(transport.requests.last.$1.queryParameters['cursor'], 'new-start');
+      transport.requests.first.$2.complete({
+        'items': [historyRow('stale')],
+      });
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      transport.requests.last.$2.complete({
+        'items': [historyRow('valid')],
+      });
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('stale')), findsNothing);
+      expect(find.byKey(const ValueKey('valid')), findsOneWidget);
+    },
+  );
+
+  testWidgets('inline history: retry in place and ignore stale generation', (
+    tester,
+  ) async {
+    final (transport, c, scroll) = await openHistory(tester);
+    await tester.tap(find.text('更早的记录'));
+    await tester.pump();
+    transport.requests.single.$2.completeError(
+      const ApiFailure('fixture offline'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('fixture offline'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(transport.requests.last.$1, transport.requests.first.$1);
+    c.task!['history_generation'] = 'replacement';
+    c.leaveNotification();
+    await tester.pump();
+    transport.requests.last.$2.complete({
+      'items': [historyRow('stale')],
+    });
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.position.minScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('stale')), findsNothing);
+    expect(find.text('更早的记录'), findsOneWidget);
+  });
 
   Future<(RoveController, ScrollController)> chat(
     WidgetTester tester, {
@@ -1286,6 +2135,109 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     c.dispose();
+  });
+
+  testWidgets('composer: Chinese draft has a full line above the tool row', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(376, 810);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 334);
+    addTearDown(() {
+      tester.view.resetViewInsets();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final c = controller(_Transport())
+      ..workbench = {
+        'capabilities': {'plan_mode': true, 'compact': true},
+      };
+    addTearDown(c.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: RoveTheme.build(Brightness.dark),
+        home: TaskPage(controller: c),
+      ),
+    );
+    final field = find.byKey(const ValueKey('chat-editor'));
+    const draft = 'app聊天框样式不行，文字只有很小一部分如图。';
+    await tester.enterText(field, draft);
+    await tester.pumpAndSettle();
+    final edit = tester.getRect(find.byType(EditableText));
+    expect(edit.width, greaterThan(300));
+    expect(
+      edit.bottom,
+      lessThanOrEqualTo(tester.getTopLeft(find.byTooltip('发送')).dy),
+    );
+    expect(find.byTooltip('Token 用量'), findsNothing);
+    expect(find.byTooltip('模型与推理设置'), findsOneWidget);
+    await tester.enterText(field, draft * 25);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getBottomRight(find.byTooltip('发送')).dy,
+      lessThanOrEqualTo(476),
+    );
+    await tester.tap(find.byTooltip('收起键盘'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Token 用量'), findsOneWidget);
+    expect(tester.widget<TextField>(field).controller!.text, draft * 25);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'composer: compact requires confirmation and sends only a fenced command',
+    (tester) async {
+      final t = _Transport()
+        ..completion.complete({'status': 'native_accepted'});
+      final c = controller(t)
+        ..workbench = {
+          'capabilities': {'compact': true},
+        };
+      addTearDown(c.dispose);
+      await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+      final editor = find.byKey(const ValueKey('chat-editor'));
+      await tester.enterText(editor, '/压缩');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('/compact'));
+      await tester.pumpAndSettle();
+      expect(t.submitted, isEmpty);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.enterText(editor, '/compact');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认'));
+      await tester.pumpAndSettle();
+      expect(t.lastCommand, '/v1/tasks/thread/manage/compact');
+      expect(
+        t.submitted.single.keys,
+        unorderedEquals(['command_id', 'runtime_epoch', 'history_generation']),
+      );
+      expect(c.operationStatus, '已提交上下文压缩');
+      await tester.pump(const Duration(seconds: 3));
+      expect(c.operationStatus, isNull);
+    },
+  );
+
+  testWidgets('composer: running thread cannot compact or submit it as text', (
+    tester,
+  ) async {
+    final t = _Transport();
+    final c = controller(t)
+      ..workbench = {
+        'capabilities': {'compact': true, 'steer': true},
+      };
+    c.task!['status'] = 'running';
+    addTearDown(c.dispose);
+    await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+    await tester.enterText(find.byType(TextField), '/compact');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请等本轮结束'), findsOneWidget);
+    expect(find.byTooltip('停止本轮'), findsOneWidget);
+    expect(t.submitted, isEmpty);
   });
 
   testWidgets(

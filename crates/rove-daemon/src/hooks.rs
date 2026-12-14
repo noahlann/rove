@@ -76,10 +76,7 @@ async fn ingest(
         .run(move |store| store.save_hook(&key, &event, &value, now_ms()))
         .await?;
     if let Some(n) = saved {
-        hooks.store.desktop_notice(&n);
-        let frame: axum::extract::ws::Utf8Bytes = json!({"type":"notification","notification":n})
-            .to_string()
-            .into();
+        let frame = hooks.store.notification_frame(&n);
         let _ = hooks.store.workbench.send(Arc::new(crate::codex::Update {
             task_id: n.task_id,
             summary: true,

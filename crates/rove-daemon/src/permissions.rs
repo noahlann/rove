@@ -60,10 +60,7 @@ async fn publish(
     let notice = store
         .run(move |s| s.native_prompt(&key, now_ms(), expires, status))
         .await?;
-    store.desktop_notice(&notice);
-    let frame: axum::extract::ws::Utf8Bytes = json!({"type":"notification","notification":notice})
-        .to_string()
-        .into();
+    let frame = store.notification_frame(&notice);
     let _ = store.workbench.send(Arc::new(crate::codex::Update {
         task_id: notice.task_id,
         summary: true,

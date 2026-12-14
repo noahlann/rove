@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'voice.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:xterm/xterm.dart';
 import '../../core/controller.dart';
@@ -52,6 +54,26 @@ class _TerminalPageState extends State<TerminalPage>
   StreamController<List<int>>? _decoded;
   bool get owns =>
       _token != null && _lease['owner'] == _client && _epoch.isNotEmpty;
+
+  Future<void> _voiceDraft() async {
+    final fence = (_id, _epoch, _token);
+    bool valid() => mounted && owns && (_id, _epoch, _token) == fence;
+    final original = _textInput.value;
+    final result = await voiceInput(context, c, valid: valid);
+    if (!valid() || result == null || original.text != _textInput.text) return;
+    if (result.keyboard) {
+      _draftFocus.requestFocus();
+      return;
+    }
+    try {
+      final spoken = result.text.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ');
+      _textInput.value = insertSpeech(original, spoken, 4000);
+    } catch (e) {
+      setState(() => _error = e.toString());
+    }
+  }
+
+  final _draftFocus = FocusNode();
   @override
   void initState() {
     super.initState();
@@ -597,6 +619,7 @@ class _TerminalPageState extends State<TerminalPage>
     _socket?.sink.close();
     _decoded?.close();
     _focus.dispose();
+    _draftFocus.dispose();
     _textInput.dispose();
     super.dispose();
   }
@@ -838,6 +861,7 @@ class _TerminalPageState extends State<TerminalPage>
                     Expanded(
                       child: TextField(
                         controller: _textInput,
+                        focusNode: _draftFocus,
                         enabled: owns,
                         minLines: 1,
                         maxLines: 3,
@@ -854,6 +878,12 @@ class _TerminalPageState extends State<TerminalPage>
                         ),
                       ),
                     ),
+                    if (!kIsWeb && owns)
+                      IconButton(
+                        tooltip: '语音输入',
+                        onPressed: _voiceDraft,
+                        icon: const Icon(Icons.mic_none_rounded),
+                      ),
                     TextButton(
                       onPressed: owns
                           ? () {

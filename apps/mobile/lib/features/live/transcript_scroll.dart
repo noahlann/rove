@@ -15,6 +15,22 @@ class TranscriptScroll extends ScrollController {
     if (hasClients) (position as _Position).forgetAnchors();
   }
 
+  void holdRow(String id) {
+    following = false;
+    if (hasClients) (position as _Position).holdRow(id);
+  }
+
+  void holdHistoryPage(GlobalKey page) {
+    if (!hasClients || following || position.pixels >= 0) return;
+    final sliver = page.currentContext?.findRenderObject();
+    if (sliver is RenderSliver && sliver.geometry != null) {
+      (position as _Position)._historyPage = (
+        sliver,
+        sliver.constraints.precedingScrollExtent,
+      );
+    }
+  }
+
   @override
   ScrollPosition createScrollPosition(
     ScrollPhysics physics,
@@ -37,6 +53,7 @@ class _Position extends ScrollPositionWithSingleContext {
   }) : super(keepScrollOffset: false);
   final TranscriptScroll owner;
   final _visible = <String, double>{};
+  (RenderSliver, double)? _historyPage;
   int _passes = 0;
   bool _skip = false;
   double _dragPoint = 0;
@@ -52,6 +69,11 @@ class _Position extends ScrollPositionWithSingleContext {
   void forgetAnchors() {
     _visible.clear();
     _skip = true;
+  }
+
+  void holdRow(String id) {
+    _visible.removeWhere((key, _) => key != id);
+    _skip = false;
   }
 
   // While dragging, keep the row under the finger. At rest, prefer the first
@@ -88,7 +110,13 @@ class _Position extends ScrollPositionWithSingleContext {
     final preserve =
         (idle || touching) && !_skip && !pin && _visible.isNotEmpty;
     // Correct only the layout delta; keep drag distance and overscroll intact.
-    final delta = preserve ? _anchorDelta() : 0.0;
+    final page = _historyPage;
+    _historyPage = null;
+    final delta = page != null && page.$1.attached
+        ? page.$2 - page.$1.constraints.precedingScrollExtent
+        : preserve
+        ? _anchorDelta()
+        : 0.0;
     final target = pin
         ? maxScrollExtent
         : touching
@@ -149,6 +177,13 @@ class _RowMarker extends RenderProxyBox {
   _RowMarker(this.scroll, this.id);
   TranscriptScroll scroll;
   String id;
+  double _height = 0;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    _height = size.height;
+  }
 
   double? get offset {
     RenderObject row = this;
@@ -162,7 +197,17 @@ class _RowMarker extends RenderProxyBox {
         data.layoutOffset == null ||
         data.keptAlive)
       return null;
-    return sliver.constraints.precedingScrollExtent + data.layoutOffset!;
+    final offset =
+        sliver.constraints.precedingScrollExtent + data.layoutOffset!;
+    // Older messages grow upwards before the live sliver. Their offsets
+    // measure the distance to the bottom of a row, not its top.
+    final viewport = RenderAbstractViewport.maybeOf(sliver);
+    final origin = viewport is RenderViewport
+        ? viewport.anchor * sliver.constraints.viewportMainAxisExtent
+        : 0.0;
+    return sliver.constraints.growthDirection == GrowthDirection.reverse
+        ? origin - offset - _height
+        : origin + offset;
   }
 
   void update(TranscriptScroll next, String name) {

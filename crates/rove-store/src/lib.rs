@@ -220,7 +220,7 @@ impl Store {
             files.insert(file.as_str().ok_or(StoreError::InvalidLimit)?);
         }
         for part in value["command"]["input"].as_array().into_iter().flatten() {
-            if matches!(part["type"].as_str(), Some("image" | "file")) {
+            if matches!(part["type"].as_str(), Some("image" | "file" | "audio")) {
                 files.insert(part["file_id"].as_str().ok_or(StoreError::InvalidLimit)?);
             }
         }

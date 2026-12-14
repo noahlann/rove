@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'voice.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/controller.dart';
@@ -31,7 +33,158 @@ class Utf8DraftLimit extends TextInputFormatter {
   ) => utf8.encode(newValue.text).length <= 8192 ? newValue : oldValue;
 }
 
-class _TaskPageState extends State<TaskPage> {
+class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
+  final _speaker = VoiceReply();
+  bool _talk = false;
+  int _generation = 0;
+  String? _replyTurn, _lastNotice;
+  ({Object? epoch, Object? history, Object? previous})? _awaiting;
+  void _stopSpeech() {
+    _generation++;
+    _awaiting = null;
+    _replyTurn = null;
+    _speaker.stop();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _stopSpeech();
+      if (mounted) setState(() => _talk = false);
+    }
+  }
+
+  Future<void> _voice() async {
+    final fence = (
+      c.selected,
+      c.task?['runtime_epoch'],
+      c.task?['history_generation'],
+    );
+    final editor = _texts[_anchorPart] ?? _prompt;
+    final snapshot = editor.value;
+    if (snapshot.composing.isValid && !snapshot.composing.isCollapsed) {
+      setState(() => _error = '请先确认输入法候选词');
+      return;
+    }
+    bool valid() =>
+        mounted &&
+        c.live &&
+        c.connected &&
+        c.control &&
+        !c.sending &&
+        c.requests.isEmpty &&
+        (c.selected, c.task?['runtime_epoch'], c.task?['history_generation']) ==
+            fence;
+    _stopSpeech();
+    final choice = await voiceInput(context, c, talk: _talk, valid: valid);
+    if (choice == null || !valid() || editor.text != snapshot.text) return;
+    setState(() {
+      _talk = choice.talk;
+      _error = null;
+    });
+    if (choice.keyboard) {
+      _focus.requestFocus();
+      return;
+    }
+    if (choice.audio != null) {
+      if (c.running) {
+        setState(() => _error = '原音仅支持新回合');
+        return;
+      }
+      await _attach(
+        chosen: [Attachment('语音.wav', choice.audio!, 'audio/wav')],
+        voice: true,
+      );
+      return;
+    }
+    try {
+      final others =
+          _parts
+              .where((p) => p['type'] == 'text' && p['draft_id'] != _anchorPart)
+              .map((p) => field(p, 'text'))
+              .join() +
+          (editor == _prompt ? '' : _prompt.text);
+      editor.value = insertSpeech(
+        snapshot,
+        choice.text,
+        8192 - utf8.encode(others).length,
+      );
+      if (editor != _prompt) {
+        _parts.firstWhere((p) => p['draft_id'] == _anchorPart)['text'] =
+            editor.text;
+        _edited();
+      }
+    } catch (e) {
+      setState(() => _error = e.toString());
+    }
+  }
+
+  void _watchReply() {
+    if (!_talk) return;
+    final pending = _awaiting;
+    if (pending != null) {
+      if (!c.connected ||
+          !c.live ||
+          pending.epoch != c.task?['runtime_epoch'] ||
+          pending.history != c.task?['history_generation']) {
+        _stopSpeech();
+        return;
+      }
+      // HTTP acceptance and the WebSocket turn update can arrive in either order.
+      final turn = c.task?['turn_id'] as String?;
+      if (turn != null && turn != pending.previous) _replyTurn ??= turn;
+    }
+    if (_replyTurn == null || c.notifications.isEmpty) return;
+    final notice = c.notifications.first;
+    if (notice['id'] == _lastNotice ||
+        notice['task_id'] != c.selected ||
+        notice['runtime_epoch'] != c.task?['runtime_epoch'] ||
+        notice['kind'] != 'completed')
+      return;
+    _lastNotice = field(notice, 'id');
+    unawaited(_readAnswer(_lastNotice!, _generation));
+  }
+
+  Future<void> _readAnswer(String id, int generation) async {
+    bool current() =>
+        mounted &&
+        _talk &&
+        generation == _generation &&
+        _replyTurn != null &&
+        c.live &&
+        c.connected &&
+        c.task?['turn_id'] == _replyTurn &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    try {
+      final detail = await c.transport.request(
+        '/v1/notifications/${Uri.encodeComponent(id)}',
+      );
+      if (!current() ||
+          detail['task_id'] != c.selected ||
+          detail['runtime_epoch'] != c.task?['runtime_epoch'] ||
+          detail['history_generation'] != c.task?['history_generation'] ||
+          detail['turn_id'] != _replyTurn)
+        return;
+      final text = field(detail, 'answer', field(detail, 'summary')).trim();
+      if (text.isEmpty) return;
+      _replyTurn = null;
+      _awaiting = null;
+      unawaited(
+        _speaker.speak(text, (error) {
+          if (mounted && generation == _generation)
+            setState(() {
+              if (error != null && error.isNotEmpty) _error = error;
+            });
+        }),
+      );
+      setState(() {});
+    } catch (e) {
+      if (current()) setState(() => _error = '读取朗读内容失败：$e');
+    }
+  }
+
   RoveController get c => widget.controller;
   final _scroll = TranscriptScroll(),
       _prompt = TextEditingController(),
@@ -49,6 +202,7 @@ class _TaskPageState extends State<TaskPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     c.viewingLatest = _viewingLatest;
     c.addListener(_changed);
     c.outputRevision.addListener(_outputChanged);
@@ -101,6 +255,8 @@ class _TaskPageState extends State<TaskPage> {
   void _changed() {
     if (!mounted) return;
     if (_draftTask != c.selected) {
+      _stopSpeech();
+      _talk = false;
       _newOutput = false;
       _scroll.following = true;
       for (final value in _texts.values) {
@@ -121,6 +277,7 @@ class _TaskPageState extends State<TaskPage> {
     if (!_scroll.following && latest != null && _lastItem != latest)
       _newOutput = true;
     _lastItem = latest;
+    _watchReply();
     setState(() {});
   }
 
@@ -158,6 +315,8 @@ class _TaskPageState extends State<TaskPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopSpeech();
     _saveDraft();
     _cancelInput();
     if (c.viewingLatest == _viewingLatest) c.viewingLatest = null;
@@ -226,8 +385,19 @@ class _TaskPageState extends State<TaskPage> {
       return;
     }
     final revision = _edit;
+    final session = c.selected;
+    final oldTurn = c.task?['turn_id'];
+    final target = (
+      epoch: c.task?['runtime_epoch'],
+      history: c.task?['history_generation'],
+      previous: c.task?['turn_id'],
+    );
+    final steering = c.running;
+    _stopSpeech();
+    final generation = _generation;
+    _lastNotice = c.notifications.firstOrNull?['id'] as String?;
     try {
-      await c.command(
+      final receipt = await c.command(
         'messages',
         data: {
           'input': input,
@@ -240,7 +410,16 @@ class _TaskPageState extends State<TaskPage> {
           },
         },
       );
-      if (mounted && revision == _edit) {
+      if (mounted &&
+          _talk &&
+          session == c.selected &&
+          generation == _generation &&
+          receipt['status'] == 'native_accepted') {
+        _awaiting = target;
+        if (steering) _replyTurn = oldTurn as String?;
+        _watchReply();
+      }
+      if (mounted && session == c.selected && revision == _edit) {
         _parts.clear();
         _prompt.clear();
         c.drafts.remove(_draftTask);
@@ -254,6 +433,7 @@ class _TaskPageState extends State<TaskPage> {
   bool _picking = false;
   Future<void> _attach({
     List<Attachment>? chosen,
+    bool voice = false,
     bool photosOnly = false,
   }) async {
     if (_picking || _uploading || c.sending || !c.connected) return;
@@ -347,7 +527,12 @@ class _TaskPageState extends State<TaskPage> {
         var offset = (upload['received'] as num).toInt();
         try {
           while (offset < file.bytes.length || file.bytes.isEmpty) {
-            if (_cancelUpload || !mounted) throw StateError('上传已取消');
+            if (_cancelUpload ||
+                !mounted ||
+                taskId != c.selected ||
+                identity !=
+                    (c.task?['runtime_epoch'], c.task?['history_generation']))
+              throw StateError('上传已取消');
             final end = (offset + 65536).clamp(0, file.bytes.length);
             final result = await c.transport.request(
               '/v1/files/$id/chunks?offset=$offset',
@@ -357,10 +542,19 @@ class _TaskPageState extends State<TaskPage> {
             offset = (result['received'] as num).toInt();
             if (result['state'] == 'ready') break;
           }
-          if (!mounted) throw StateError('上传页面已关闭');
+          if (!mounted ||
+              taskId != c.selected ||
+              _cancelUpload ||
+              identity !=
+                  (c.task?['runtime_epoch'], c.task?['history_generation']))
+            throw StateError('上传页面已关闭');
           setState(
             () => _parts.insert(insertion++, {
-              'type': file.image ? 'image' : 'file',
+              'type': voice
+                  ? 'audio'
+                  : file.image
+                  ? 'image'
+                  : 'file',
               'file_id': id,
               'name': file.name,
             }),
@@ -416,6 +610,11 @@ class _TaskPageState extends State<TaskPage> {
 
   Future<void> _manage(String operation) async {
     final task = c.task!;
+    final scope = (
+      c.selected,
+      task['runtime_epoch'],
+      task['history_generation'],
+    );
     final text = TextEditingController(
       text: operation == 'rename' ? field(task, 'title') : '',
     );
@@ -427,6 +626,7 @@ class _TaskPageState extends State<TaskPage> {
                 'rename': '修改会话名称',
                 'archive': '归档会话',
                 'fork': '创建独立分支',
+                'compact': '压缩上下文？',
                 'unarchive': '取消归档',
               }[operation] ??
               operation,
@@ -434,7 +634,9 @@ class _TaskPageState extends State<TaskPage> {
         content: operation == 'rename'
             ? TextField(controller: text, autofocus: true)
             : Text(
-                operation == 'fork'
+                operation == 'compact'
+                    ? 'Codex 将总结较早的对话，为后续消息腾出上下文空间。不会删除聊天记录。'
+                    : operation == 'fork'
                     ? '会新建具有独立原生 ID 的分支会话。'
                     : '操作目标：${task['title']}',
               ),
@@ -452,7 +654,19 @@ class _TaskPageState extends State<TaskPage> {
     );
     final value = text.text;
     text.dispose();
-    if (yes != true) return;
+    if (yes != true || !mounted) return;
+    if (scope !=
+            (
+              c.selected,
+              c.task?['runtime_epoch'],
+              c.task?['history_generation'],
+            ) ||
+        c.running ||
+        c.requests.isNotEmpty ||
+        c.sending) {
+      setState(() => _error = '会话状态已变化，请重新确认操作');
+      return;
+    }
     try {
       final receipt = await c.command(
         'manage/$operation',
@@ -914,25 +1128,65 @@ class _TaskPageState extends State<TaskPage> {
   }
 
   Map<String, String> get _commands => {
+    if (c.capability('compact')) '/compact': '压缩上下文',
     if (c.capability('goals')) '/goal': '会话目标',
     '/model': '模型与推理',
+    '/usage': 'Token 用量',
+    if (c.capability('plan_mode')) '/mode': '切换会话模式',
     if (c.capability('plan_mode')) ...{'/plan': '规划', '/default': '执行'},
     '/files': '文件与产物',
     if (c.capability('revert')) '/timeline': '时间线与回退',
+    if (c.capability('rename')) '/rename': '修改名称',
+    if (c.capability('fork')) '/fork': '创建分支',
+    '/copy': '复制会话 ID',
+    if (c.capability('archive')) '/archive': '归档会话',
+    '/help': '全部指令',
   };
 
-  Future<void> _shortcut(String name) async {
+  Future<void> _commandMenu() async {
+    final taskId = c.selected;
+    final command = await pickOption(context, '快捷指令', [
+      for (final entry in _commands.entries)
+        if (entry.key != '/help')
+          option(
+            entry.key,
+            '${entry.key}   ${entry.value}',
+            icon: Icons.chevron_right_rounded,
+          ),
+    ]);
+    if (mounted && command != null && taskId == c.selected) {
+      await _shortcut(command, keepDraft: true);
+    }
+  }
+
+  Future<void> _shortcut(String name, {bool keepDraft = false}) async {
     final task = c.task;
     if (task == null ||
         !_commands.containsKey(name) ||
+        _uploading ||
         c.sending ||
         !c.live ||
         !c.control ||
         !c.connected)
       return;
-    _prompt.clear();
+    const management = {'/compact', '/rename', '/fork', '/archive'};
+    if (management.contains(name) && (c.running || c.requests.isNotEmpty)) {
+      setState(() => _error = '请等本轮结束并处理待办后再使用 $name');
+      return;
+    }
+    if (_error != null) setState(() => _error = null);
+    if (!keepDraft) _prompt.clear();
     _focus.unfocus();
+    if (management.contains(name)) return _manage(name.substring(1));
     switch (name) {
+      case '/usage':
+        return SessionUsage.show(context, c);
+      case '/copy':
+        return Clipboard.setData(ClipboardData(text: field(task, 'id')));
+      case '/mode':
+        return _chooseMode(task);
+      case '/help':
+        return _commandMenu();
       case '/model':
         return _modelSettings(task);
       case '/goal':
@@ -955,11 +1209,15 @@ class _TaskPageState extends State<TaskPage> {
     valueListenable: _prompt,
     builder: (ctx, value, _) {
       if (!value.text.startsWith('/') ||
-          value.text.length > 12 ||
-          value.composing.isValid)
+          value.text.length > 24 ||
+          (value.composing.isValid && !value.composing.isCollapsed))
         return const SizedBox.shrink();
       final matches = _commands.entries
-          .where((e) => e.key.startsWith(value.text.toLowerCase()))
+          .where(
+            (e) =>
+                e.key.startsWith(value.text.toLowerCase()) ||
+                e.value.contains(value.text.substring(1)),
+          )
           .toList();
       if (matches.isEmpty) return const SizedBox.shrink();
       return ConstrainedBox(
@@ -971,6 +1229,8 @@ class _TaskPageState extends State<TaskPage> {
               3,
         ),
         child: ListView(
+          primary: false,
+          padding: EdgeInsets.zero,
           shrinkWrap: true,
           children: [
             for (final e in matches)
@@ -999,6 +1259,8 @@ class _TaskPageState extends State<TaskPage> {
       if (c.capability('goals') && c.control && c.connected && c.live)
         option('goal', '会话目标', icon: Icons.outlined_flag_rounded),
       if (editable) ...[
+        if (c.capability('compact') && c.live)
+          option('compact', '压缩上下文', icon: Icons.compress_rounded),
         if (c.capability('rename'))
           option('rename', '修改名称', icon: Icons.edit_outlined),
         if (c.capability('fork'))
@@ -1039,6 +1301,310 @@ class _TaskPageState extends State<TaskPage> {
       icon: Icon(
         plan ? Icons.alt_route_rounded : Icons.bolt_rounded,
         color: plan ? Theme.of(context).colorScheme.primary : null,
+      ),
+    );
+  }
+
+  Duration get _motion => MediaQuery.disableAnimationsOf(context)
+      ? Duration.zero
+      : const Duration(milliseconds: 180);
+
+  Widget _editor(bool canSend) => CallbackShortcuts(
+    bindings: {
+      for (final key in const [
+        SingleActivator(LogicalKeyboardKey.enter, control: true),
+        SingleActivator(LogicalKeyboardKey.enter, meta: true),
+      ])
+        key: () {
+          if (canSend && !_prompt.value.composing.isValid) _send();
+        },
+    },
+    child: TextField(
+      key: const ValueKey('chat-editor'),
+      controller: _prompt,
+      focusNode: _focus,
+      enabled: c.control,
+      inputFormatters: const [Utf8DraftLimit()],
+      onTap: () => _anchorPart = null,
+      keyboardType: TextInputType.multiline,
+      textInputAction: TextInputAction.newline,
+      minLines: 1,
+      maxLines: 6,
+      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+        fontSize: 16,
+        height: 1.45,
+        letterSpacing: 0,
+      ),
+      decoration: InputDecoration(
+        isDense: true,
+        hintMaxLines: 1,
+        hintText: !c.control
+            ? '仅查看'
+            : c.running
+            ? '补充…'
+            : '发消息…',
+        border: InputBorder.none,
+        enabledBorder: InputBorder.none,
+        focusedBorder: InputBorder.none,
+        fillColor: Colors.transparent,
+        contentPadding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+      ),
+    ),
+  );
+
+  Widget _tools(
+    Json task,
+    bool canSend,
+  ) => ValueListenableBuilder<TextEditingValue>(
+    valueListenable: _prompt,
+    builder: (context, value, _) {
+      final filled = value.text.trim().isNotEmpty || _parts.isNotEmpty;
+      final voice = !kIsWeb && canSend && !_talk;
+      final showMic = voice && !filled;
+      return Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '选择图片',
+                    onPressed: canSend ? () => _attach(photosOnly: true) : null,
+                    icon: const Icon(Icons.photo_library_outlined),
+                  ),
+                  IconButton(
+                    tooltip: '选择文件',
+                    onPressed: canSend ? () => _attach() : null,
+                    icon: const Icon(Icons.attach_file_rounded),
+                  ),
+                  if (c.control)
+                    IconButton(
+                      tooltip: '快捷指令',
+                      onPressed: c.sending || _uploading || !c.connected
+                          ? null
+                          : _commandMenu,
+                      icon: const Icon(Icons.terminal_rounded),
+                    ),
+                  if (c.capability('plan_mode') && c.control)
+                    _modeControl(task),
+                ],
+              ),
+            ),
+          ),
+          if (voice && filled)
+            IconButton(
+              tooltip: '语音输入',
+              onPressed: _voice,
+              icon: const Icon(Icons.mic_none_rounded),
+            ),
+          IconButton.filled(
+            tooltip: showMic ? '语音输入' : '发送',
+            onPressed: showMic
+                ? _voice
+                : canSend && filled
+                ? _send
+                : null,
+            icon: AnimatedSwitcher(
+              duration: _motion,
+              switchInCurve: Curves.easeOutCubic,
+              transitionBuilder: (child, animation) => FadeTransition(
+                opacity: animation,
+                child: ScaleTransition(scale: animation, child: child),
+              ),
+              child: c.sending
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      showMic ? Icons.mic_rounded : Icons.arrow_upward_rounded,
+                      key: ValueKey(showMic),
+                    ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Widget _composer(Json task, bool canSend) {
+    final scheme = Theme.of(context).colorScheme;
+    final room =
+        MediaQuery.sizeOf(context).height -
+        MediaQuery.viewInsetsOf(context).bottom;
+    final limit = (room * .60).clamp(120.0, 480.0);
+    return SafeArea(
+      top: false,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: limit),
+        child: ListenableBuilder(
+          listenable: _focus,
+          builder: (context, child) => AnimatedContainer(
+            duration: _motion,
+            curve: Curves.easeOutCubic,
+            margin: EdgeInsets.fromLTRB(
+              _focus.hasFocus ? 8 : 12,
+              4,
+              _focus.hasFocus ? 8 : 12,
+              8,
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
+            decoration: BoxDecoration(
+              color: scheme.surface,
+              borderRadius: BorderRadius.circular(_focus.hasFocus ? 18 : 22),
+              border: Border.all(
+                color: _focus.hasFocus
+                    ? scheme.primary.withValues(alpha: .68)
+                    : scheme.outlineVariant,
+              ),
+            ),
+            child: child,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Flexible(
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_talk)
+                        Row(
+                          children: [
+                            IconButton(
+                              tooltip: '继续说话',
+                              onPressed: canSend ? _voice : null,
+                              icon: const Icon(Icons.mic_outlined),
+                            ),
+                            Expanded(
+                              child: Text(_speaker.active ? '正在朗读' : '对话朗读'),
+                            ),
+                            IconButton(
+                              tooltip: '退出语音对话',
+                              onPressed: () => setState(() {
+                                _talk = false;
+                                _stopSpeech();
+                              }),
+                              icon: const Icon(Icons.close),
+                            ),
+                          ],
+                        ),
+                      if (task['goal'] != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            'Goal · ${(task['goal'] as Map)['status']} · ${(task['goal'] as Map)['objective']}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      if (_parts.isNotEmpty)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 160),
+                          child: ListView(
+                            shrinkWrap: true,
+                            children: _parts.map((part) {
+                              if (part['type'] == 'text') {
+                                final id = field(part, 'draft_id');
+                                final text = _texts.putIfAbsent(
+                                  id,
+                                  () => TextEditingController(
+                                    text: field(part, 'text'),
+                                  ),
+                                );
+                                return TextField(
+                                  controller: text,
+                                  inputFormatters: const [Utf8DraftLimit()],
+                                  onTap: () => _anchorPart = id,
+                                  maxLines: null,
+                                  onChanged: (value) {
+                                    part['text'] = value;
+                                    _edited();
+                                  },
+                                  decoration: const InputDecoration(
+                                    labelText: '图片之间的文字',
+                                  ),
+                                );
+                              }
+                              return Row(
+                                children: [
+                                  if (part['type'] == 'image')
+                                    SizedBox(
+                                      width: 72,
+                                      height: 72,
+                                      child: AuthImage(
+                                        transport: c.transport,
+                                        taskId: c.selected!,
+                                        source: 'artifact:${part['file_id']}',
+                                      ),
+                                    )
+                                  else
+                                    const Icon(Icons.attach_file),
+                                  Expanded(
+                                    child: Text(field(part, 'name', '附件')),
+                                  ),
+                                  IconButton(
+                                    tooltip: '移除附件',
+                                    onPressed: c.sending
+                                        ? null
+                                        : () => _removePart(part),
+                                    icon: const Icon(Icons.close),
+                                  ),
+                                ],
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      if (_uploading)
+                        Row(
+                          children: [
+                            const Expanded(child: LinearProgressIndicator()),
+                            TextButton(
+                              onPressed: () =>
+                                  setState(() => _cancelUpload = true),
+                              child: const Text('取消上传'),
+                            ),
+                          ],
+                        ),
+                      if (_mode != null || _model != null || _effort != null)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                          child: Text(
+                            [
+                              if (c.running) '下一回合',
+                              if (_mode != null) _mode == 'plan' ? '规划' : '执行',
+                              if (_model != null) _model!,
+                              if (_effort != null) _effort!,
+                            ].join(' · '),
+                            style: Theme.of(context).textTheme.bodySmall,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      if (c.control)
+                        AnimatedSize(
+                          duration: _motion,
+                          alignment: Alignment.bottomCenter,
+                          curve: Curves.easeOutCubic,
+                          child: _shortcuts(),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: (limit - 72).clamp(46.0, room * .34 + 46),
+                ),
+                child: _editor(canSend),
+              ),
+              _tools(task, canSend),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1140,28 +1706,70 @@ class _TaskPageState extends State<TaskPage> {
                 overflow: TextOverflow.ellipsis,
               ),
               if (task != null)
-                Tooltip(
-                  message: subtitle ?? '',
-                  child: Text(
-                    '${(task['workspace'] as Map?)?['name'] ?? ''} · $subtitle',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
+                ListenableBuilder(
+                  listenable: _focus,
+                  builder: (context, child) =>
+                      _focus.hasFocus &&
+                          !c.running &&
+                          c.control &&
+                          !progress &&
+                          c.connected
+                      ? Tooltip(
+                          message: '模型与推理设置',
+                          child: InkWell(
+                            onTap: () => _modelSettings(task),
+                            child: Text(
+                              [
+                                field(task, 'model').isEmpty
+                                    ? '默认模型'
+                                    : field(task, 'model'),
+                                if (field(task, 'effort').isNotEmpty)
+                                  field(task, 'effort'),
+                              ].join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ),
+                        )
+                      : child!,
+                  child: Tooltip(
+                    message: subtitle ?? '',
+                    child: Text(
+                      '${(task['workspace'] as Map?)?['name'] ?? ''} · $subtitle',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                   ),
                 ),
             ],
           ),
           actions: [
             if (ready)
-              IconButton(
-                tooltip: '文件与产物',
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => FilesPage(controller: c),
-                  ),
+              ListenableBuilder(
+                listenable: _focus,
+                builder: (context, child) => AnimatedSwitcher(
+                  duration: _motion,
+                  child: _focus.hasFocus
+                      ? IconButton(
+                          key: const ValueKey('hide-keyboard'),
+                          tooltip: '收起键盘',
+                          icon: const Icon(Icons.keyboard_hide_outlined),
+                          onPressed: _focus.unfocus,
+                        )
+                      : child,
                 ),
-                icon: const Icon(Icons.folder_open),
+                child: IconButton(
+                  tooltip: '文件与产物',
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => FilesPage(controller: c),
+                    ),
+                  ),
+                  icon: const Icon(Icons.folder_open),
+                ),
               ),
             if (ready)
               IconButton(
@@ -1193,77 +1801,88 @@ class _TaskPageState extends State<TaskPage> {
                         ),
                       ),
                     if (task != null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Tooltip(
-                                message: '模型与推理设置',
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(12),
-                                  onTap: c.control
-                                      ? () => _modelSettings(task)
-                                      : null,
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      minHeight: 48,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        const SizedBox(width: 4),
-                                        Flexible(
-                                          child: Text(
-                                            [
-                                              field(task, 'model').isEmpty
-                                                  ? '默认模型'
-                                                  : field(task, 'model'),
-                                              if (field(
-                                                task,
-                                                'effort',
-                                              ).isNotEmpty)
-                                                field(task, 'effort'),
-                                            ].join(' · '),
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .labelLarge
-                                                ?.copyWith(
-                                                  fontSize: 13,
-                                                  letterSpacing: 0,
-                                                ),
+                      ListenableBuilder(
+                        listenable: _focus,
+                        builder: (context, child) => AnimatedSize(
+                          duration: _motion,
+                          alignment: Alignment.topCenter,
+                          curve: Curves.easeOutCubic,
+                          child: _focus.hasFocus && !c.running
+                              ? const SizedBox(width: double.infinity)
+                              : child,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Tooltip(
+                                  message: '模型与推理设置',
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: c.control
+                                        ? () => _modelSettings(task)
+                                        : null,
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        minHeight: 48,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              [
+                                                field(task, 'model').isEmpty
+                                                    ? '默认模型'
+                                                    : field(task, 'model'),
+                                                if (field(
+                                                  task,
+                                                  'effort',
+                                                ).isNotEmpty)
+                                                  field(task, 'effort'),
+                                              ].join(' · '),
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .labelLarge
+                                                  ?.copyWith(
+                                                    fontSize: 13,
+                                                    letterSpacing: 0,
+                                                  ),
+                                            ),
                                           ),
-                                        ),
-                                        if (c.control)
-                                          const Icon(
-                                            Icons.keyboard_arrow_down_rounded,
-                                            size: 18,
-                                          ),
-                                      ],
+                                          if (c.control)
+                                            const Icon(
+                                              Icons.keyboard_arrow_down_rounded,
+                                              size: 18,
+                                            ),
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ),
-                            SessionUsage(c),
-                            RoveStatus(
-                              statusLabel(field(task, 'status')),
-                              active: c.running,
-                            ),
-                            if (c.running)
-                              IconButton(
-                                tooltip: '停止本轮',
-                                onPressed:
-                                    c.control && c.connected && !c.sending
-                                    ? () => _action(
-                                        'interrupt',
-                                        data: {'turn_id': task['turn_id']},
-                                      )
-                                    : null,
-                                icon: const Icon(Icons.stop_circle_outlined),
+                              SessionUsage(c),
+                              RoveStatus(
+                                statusLabel(field(task, 'status')),
+                                active: c.running,
                               ),
-                          ],
+                              if (c.running)
+                                IconButton(
+                                  tooltip: '停止本轮',
+                                  onPressed:
+                                      c.control && c.connected && !c.sending
+                                      ? () => _action(
+                                          'interrupt',
+                                          data: {'turn_id': task['turn_id']},
+                                        )
+                                      : null,
+                                  icon: const Icon(Icons.stop_circle_outlined),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     if (problem != null && (c.connected || problem != c.error))
@@ -1287,26 +1906,11 @@ class _TaskPageState extends State<TaskPage> {
                                       task['history_generation'],
                                     )),
                                     controller: c,
+                                    runtimeEpoch: task['runtime_epoch'],
                                     scroll: _scroll,
                                     onExpand: _toggleInline,
-                                    earlier: task['history_cursor'] == null
-                                        ? null
-                                        : TextButton(
-                                            onPressed: () => Navigator.push(
-                                              context,
-                                              MaterialPageRoute<void>(
-                                                builder: (_) =>
-                                                    HistoryItemsPage(
-                                                      controller: c,
-                                                      cursor: field(
-                                                        task,
-                                                        'history_cursor',
-                                                      ),
-                                                    ),
-                                              ),
-                                            ),
-                                            child: const Text('更早的记录'),
-                                          ),
+                                    historyCursor:
+                                        task['history_cursor'] as String?,
                                   ),
                                   if (!_scroll.following && _newOutput)
                                     Positioned(
@@ -1345,264 +1949,7 @@ class _TaskPageState extends State<TaskPage> {
                         ),
                       ),
                     if (ready && c.live && c.requests.isEmpty)
-                      SafeArea(
-                        top: false,
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxHeight:
-                                ((MediaQuery.sizeOf(context).height -
-                                            MediaQuery.viewInsetsOf(
-                                              context,
-                                            ).bottom) *
-                                        .60)
-                                    .clamp(120, 480),
-                          ),
-                          child: SingleChildScrollView(
-                            child: Container(
-                              margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Theme.of(context).colorScheme.surface,
-                                borderRadius: BorderRadius.circular(24),
-                                border: Border.all(
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.outlineVariant,
-                                  width: .7,
-                                ),
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (c.control) _shortcuts(),
-                                  if (task['goal'] != null)
-                                    Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: Text(
-                                        'Goal · ${(task['goal'] as Map)['status']} · ${(task['goal'] as Map)['objective']}',
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  if (_parts.isNotEmpty)
-                                    ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        maxHeight: 160,
-                                      ),
-                                      child: ListView(
-                                        shrinkWrap: true,
-                                        children: _parts.map((part) {
-                                          if (part['type'] == 'text') {
-                                            final id = field(part, 'draft_id');
-                                            final text = _texts.putIfAbsent(
-                                              id,
-                                              () => TextEditingController(
-                                                text: field(part, 'text'),
-                                              ),
-                                            );
-                                            return TextField(
-                                              controller: text,
-                                              inputFormatters: const [
-                                                Utf8DraftLimit(),
-                                              ],
-                                              onTap: () => _anchorPart = id,
-                                              maxLines: null,
-                                              onChanged: (value) {
-                                                part['text'] = value;
-                                                _edited();
-                                              },
-                                              decoration: const InputDecoration(
-                                                labelText: '图片之间的文字',
-                                              ),
-                                            );
-                                          }
-                                          return Row(
-                                            children: [
-                                              if (part['type'] == 'image')
-                                                SizedBox(
-                                                  width: 72,
-                                                  height: 72,
-                                                  child: AuthImage(
-                                                    transport: c.transport,
-                                                    taskId: c.selected!,
-                                                    source:
-                                                        'artifact:${part['file_id']}',
-                                                  ),
-                                                )
-                                              else
-                                                const Icon(Icons.attach_file),
-                                              Expanded(
-                                                child: Text(
-                                                  field(part, 'name', '附件'),
-                                                ),
-                                              ),
-                                              IconButton(
-                                                tooltip: '移除附件',
-                                                onPressed: c.sending
-                                                    ? null
-                                                    : () => _removePart(part),
-                                                icon: const Icon(Icons.close),
-                                              ),
-                                            ],
-                                          );
-                                        }).toList(),
-                                      ),
-                                    ),
-                                  if (_uploading)
-                                    Row(
-                                      children: [
-                                        const Expanded(
-                                          child: LinearProgressIndicator(),
-                                        ),
-                                        TextButton(
-                                          onPressed: () => setState(
-                                            () => _cancelUpload = true,
-                                          ),
-                                          child: const Text('取消上传'),
-                                        ),
-                                      ],
-                                    ),
-                                  Row(
-                                    crossAxisAlignment: CrossAxisAlignment.end,
-                                    children: [
-                                      IconButton(
-                                        tooltip: '选择图片',
-                                        onPressed: canSend
-                                            ? () => _attach(photosOnly: true)
-                                            : null,
-                                        icon: const Icon(
-                                          Icons.photo_library_outlined,
-                                        ),
-                                      ),
-                                      IconButton(
-                                        tooltip: '选择文件',
-                                        onPressed: canSend
-                                            ? () => _attach()
-                                            : null,
-                                        icon: const Icon(
-                                          Icons.attach_file_rounded,
-                                        ),
-                                      ),
-                                      Expanded(
-                                        child: CallbackShortcuts(
-                                          bindings: {
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.enter,
-                                              control: true,
-                                            ): () {
-                                              if (!_prompt
-                                                  .value
-                                                  .composing
-                                                  .isValid)
-                                                _send();
-                                            },
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.enter,
-                                              meta: true,
-                                            ): () {
-                                              if (!_prompt
-                                                  .value
-                                                  .composing
-                                                  .isValid)
-                                                _send();
-                                            },
-                                          },
-                                          child: TextField(
-                                            controller: _prompt,
-                                            inputFormatters: const [
-                                              Utf8DraftLimit(),
-                                            ],
-                                            onTap: () => _anchorPart = null,
-                                            focusNode: _focus,
-                                            minLines: 1,
-                                            maxLines: 5,
-                                            decoration: InputDecoration(
-                                              enabled: c.control,
-                                              hintMaxLines: 1,
-                                              hintText: !c.control
-                                                  ? '仅查看'
-                                                  : c.running
-                                                  ? '补充…'
-                                                  : '发消息…',
-                                              border: InputBorder.none,
-                                              enabledBorder: InputBorder.none,
-                                              focusedBorder: InputBorder.none,
-                                              fillColor: Colors.transparent,
-                                              contentPadding:
-                                                  const EdgeInsets.fromLTRB(
-                                                    8,
-                                                    12,
-                                                    8,
-                                                    8,
-                                                  ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      if (c.capability('plan_mode') &&
-                                          c.control)
-                                        _modeControl(task),
-                                      ValueListenableBuilder<TextEditingValue>(
-                                        valueListenable: _prompt,
-                                        builder: (ctx, value, _) {
-                                          final filled =
-                                              value.text.trim().isNotEmpty ||
-                                              _parts.isNotEmpty;
-                                          return IconButton.filled(
-                                            tooltip: '发送',
-                                            onPressed: canSend && filled
-                                                ? _send
-                                                : null,
-                                            icon: c.sending
-                                                ? const SizedBox.square(
-                                                    dimension: 18,
-                                                    child:
-                                                        CircularProgressIndicator(
-                                                          strokeWidth: 2,
-                                                        ),
-                                                  )
-                                                : const Icon(
-                                                    Icons.arrow_upward_rounded,
-                                                  ),
-                                          );
-                                        },
-                                      ),
-                                    ],
-                                  ),
-                                  if (_mode != null ||
-                                      _model != null ||
-                                      _effort != null)
-                                    Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        12,
-                                        0,
-                                        12,
-                                        6,
-                                      ),
-                                      child: Text(
-                                        [
-                                          if (c.running) '下一回合',
-                                          if (_mode != null)
-                                            _mode == 'plan' ? '规划' : '执行',
-                                          if (_model != null) _model!,
-                                          if (_effort != null) _effort!,
-                                        ].join(' · '),
-                                        style: Theme.of(
-                                          context,
-                                        ).textTheme.bodySmall,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                      _composer(task, canSend),
                   ],
                 ),
               ),
@@ -1612,66 +1959,4 @@ class _TaskPageState extends State<TaskPage> {
       ),
     );
   }
-}
-
-class HistoryItemsPage extends StatefulWidget {
-  const HistoryItemsPage({
-    super.key,
-    required this.controller,
-    required this.cursor,
-  });
-  final RoveController controller;
-  final String cursor;
-  @override
-  State<HistoryItemsPage> createState() => _HistoryItemsPageState();
-}
-
-class _HistoryItemsPageState extends State<HistoryItemsPage> {
-  late String? _cursor = widget.cursor;
-  List<Json> _items = [];
-  String? _error;
-  bool _busy = false;
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    if (_cursor == null) return;
-    setState(() => _busy = true);
-    try {
-      final page = await widget.controller.transport.request(
-        '/v1/tasks/${Uri.encodeComponent(widget.controller.selected!)}/history?${Uri(queryParameters: {'cursor': _cursor!}).query}',
-      );
-      if (mounted)
-        setState(() {
-          _items = objects(page['items']);
-          _cursor = page['next_cursor'] as String?;
-        });
-    } catch (e) {
-      if (mounted) setState(() => _error = e.toString());
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('原生历史记录')),
-    body: Column(
-      children: [
-        if (_busy) const LinearProgressIndicator(),
-        if (_error != null) Text(_error!),
-        Expanded(
-          child: Transcript(controller: widget.controller, history: _items),
-        ),
-        if (_cursor != null)
-          TextButton(
-            onPressed: _busy ? null : _load,
-            child: const Text('更早一页'),
-          ),
-      ],
-    ),
-  );
 }

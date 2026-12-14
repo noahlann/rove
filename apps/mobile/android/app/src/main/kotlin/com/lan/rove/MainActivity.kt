@@ -2,9 +2,15 @@ package com.lan.rove
 
 import android.Manifest
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -27,11 +33,19 @@ class MainActivity : FlutterActivity() {
     private var pending: MethodChannel.Result? = null
     private var download: ByteArray? = null
     private var launch: Map<String, Any>? = null
+    private var platform: MethodChannel? = null
+    private var voice: Voice? = null
+    private val notifications get() = getSystemService(NotificationManager::class.java)!!
+    private val noticeId = Regex("[0-9a-f]{32}")
+    private val alertsChannel = "rove.work"
+    private val quietChannel = "rove.quiet"
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        voice = Voice(this, engine.dartExecutor.binaryMessenger)
         capture(intent)
-        MethodChannel(engine.dartExecutor.binaryMessenger, "com.lan.rove/platform").setMethodCallHandler { call, result ->
+        platform = MethodChannel(engine.dartExecutor.binaryMessenger, "com.lan.rove/platform")
+        platform?.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
                     "toolSheets" -> {
@@ -64,6 +78,31 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "consumeLaunchRequest" -> { result.success(launch); launch = null }
+                    "hasLaunchRequest" -> result.success(launch != null)
+                    "localAlerts" -> {
+                        val prefs = getSharedPreferences("rove_alerts", MODE_PRIVATE)
+                        call.argument<Boolean>("enabled")?.let { enabled ->
+                            prefs.edit().putBoolean("enabled", enabled).apply()
+                            if (!enabled) notifications.cancelAll()
+                        }
+                        if (prefs.getBoolean("enabled", false)) ensureChannels()
+                        result.success(prefs.getBoolean("enabled", false))
+                    }
+                    "localNotice" -> {
+                        val route = call.argument<String>("route") ?: error("Missing route")
+                        val machine = call.argument<String>("machine") ?: error("Missing machine")
+                        require(noticeId.matches(route) && noticeId.matches(machine))
+                        if (call.argument<Boolean>("cancel") == true) notifications.cancel(route, 1)
+                        else postNotice(machine, route, call.argument<String>("text") ?: "工作提醒",
+                            call.argument<Boolean>("sound") != false)
+                        result.success(null)
+                    }
+                    "notificationEnabled" -> result.success(notifications.areNotificationsEnabled())
+                    "notificationPresentation" -> {
+                        val channel = if (Build.VERSION.SDK_INT >= 26) notifications.getNotificationChannel(alertsChannel) else null
+                        result.success(mapOf("pushSupported" to false,
+                            "sound" to channel?.let { it.importance >= NotificationManager.IMPORTANCE_DEFAULT && it.sound != null }))
+                    }
                     "requestNotificationPermission" -> {
                         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                             reserve(result)
@@ -105,6 +144,46 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun ensureChannels() {
+        if (Build.VERSION.SDK_INT < 26) return
+        if (notifications.getNotificationChannel(alertsChannel) == null) {
+            val work = NotificationChannel(alertsChannel, "工作提醒", NotificationManager.IMPORTANCE_HIGH)
+            work.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build())
+            notifications.createNotificationChannel(work)
+        }
+        if (notifications.getNotificationChannel(quietChannel) == null) {
+            val quiet = NotificationChannel(quietChannel, "静音提醒", NotificationManager.IMPORTANCE_LOW)
+            quiet.setSound(null, null)
+            notifications.createNotificationChannel(quiet)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun postNotice(machine: String, route: String, text: String, sound: Boolean) {
+        if (!notifications.areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val open = Intent(this, MainActivity::class.java).apply {
+            action = "com.lan.rove.OPEN_NOTICE"
+            data = Uri.parse("rove://notice/$machine/$route")
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val tap = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            ensureChannels()
+            Notification.Builder(this, if (sound) alertsChannel else quietChannel).setTimeoutAfter(600000L)
+        } else {
+            Notification.Builder(this).apply {
+                if (sound) setDefaults(Notification.DEFAULT_SOUND).setPriority(Notification.PRIORITY_HIGH)
+                else setPriority(Notification.PRIORITY_LOW)
+            }
+        }
+        notifications.notify(route, 1, builder.setSmallIcon(R.drawable.ic_notice)
+            .setCategory(Notification.CATEGORY_REMINDER).setContentTitle("Rove")
+            .setContentText(text.take(256)).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(tap).build())
+    }
+
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(alias, null) as? SecretKey)?.let { return it }
@@ -121,6 +200,13 @@ class MainActivity : FlutterActivity() {
 
     private fun capture(source: Intent?) {
         val uri = source?.data ?: return
+        if (source.action == "com.lan.rove.OPEN_NOTICE" && uri.scheme == "rove" && uri.host == "notice") {
+            val keys = uri.pathSegments
+            if (keys.size == 2 && keys.all { noticeId.matches(it) }) {
+                launch = mapOf("machine_id" to keys[0], "rove_route" to keys[1])
+            }
+            return
+        }
         if (uri.scheme != "rove" || uri.host != "request" || uri.toString().length > 2048) return
         val values = mutableMapOf<String, Any>()
         for (field in listOf("machine_id", "session_id", "runtime_epoch", "request_id")) {
@@ -138,6 +224,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         capture(intent)
+        if (launch != null) platform?.invokeMethod("launchAvailable", null)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -193,10 +280,20 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grants)
+        if (requestCode == 104) voice?.permission(grants.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         if (requestCode == 102) { pending?.success(grants.firstOrNull() == PackageManager.PERMISSION_GRANTED); pending = null }
     }
 
+    override fun onStop() {
+        voice?.cancel()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        voice?.close()
+        voice = null
+        platform?.setMethodCallHandler(null)
+        platform = null
         pending?.error("activity_closed", "Platform operation was cancelled", null)
         pending = null
         download = null

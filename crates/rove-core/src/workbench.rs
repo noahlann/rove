@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum MessageInput {
     Text { text: String },
     Image { file_id: String },
+    Audio { file_id: String },
     File { file_id: String },
 }
 

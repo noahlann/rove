@@ -534,6 +534,19 @@ pub(crate) async fn chunk(
             .await?,
     ))
 }
+pub(crate) async fn remove_artifact(path: PathBuf) -> std::io::Result<()> {
+    let wav = path.with_extension("wav");
+    // Remove the source first so a racing native handoff cannot recreate the link.
+    for name in [path, wav] {
+        match tokio::fs::remove_file(name).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn cancel(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -546,12 +559,7 @@ pub(crate) async fn cancel(
         .store
         .run(move |store| store.cancel_file(&id, &owner))
         .await?;
-    blocking(move || match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io(error)),
-    })
-    .await?;
+    remove_artifact(path).await.map_err(io)?;
     Ok(Json(json!({"status":"cancelled"})))
 }
 pub(crate) async fn list(

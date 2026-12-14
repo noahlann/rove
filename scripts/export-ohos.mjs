@@ -43,8 +43,9 @@ if (!existsSync(join(out, 'build-profile.json5'))) {
   json('build-profile.json5',profile);
 }
 json('hvigor/hvigor-config.json5',{modelVersion:'26.0.1',dependencies:{}});
-json('oh-package.json5',{modelVersion:'26.0.1',name:'rove',version:'1.0.0',dependencies:{}});
-json('entry/oh-package.json5',{name:'entry',version:'1.0.0',dependencies:{'@ohos/flutter_ohos':'file:./har/'+harName}});
+const version = JSON.parse(readFileSync(join(source, 'AppScope/app.json5'), 'utf8')).app.versionName;
+json('oh-package.json5',{modelVersion:'26.0.1',name:'rove',version,dependencies:{}});
+json('entry/oh-package.json5',{name:'entry',version,dependencies:{'@ohos/flutter_ohos':'file:./har/'+harName}});
 write('hvigorfile.ts', "import { appTasks } from '@ohos/hvigor-ohos-plugin';\nexport default { system: appTasks, plugins: [] };\n");
 // All platforms use the in-tree MethodChannel. There are no third-party native plugins.
 const ability = 'entry/src/main/ets/entryability/EntryAbility.ets';

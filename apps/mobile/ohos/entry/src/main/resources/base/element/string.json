@@ -1,6 +1,10 @@
 {
   "string": [
     {
+      "name": "microphone_reason",
+      "value": "用于你主动开启的语音听写和对话"
+    },
+    {
       "name": "module_desc",
       "value": "module description"
     },

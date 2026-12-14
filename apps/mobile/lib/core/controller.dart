@@ -598,7 +598,8 @@ class RoveController extends ChangeNotifier {
       _attempts.remove(path);
       operationStatus = switch (receipt['status']) {
         'native_resolved' => '原生请求已处理，可能在另一端完成',
-        'native_accepted' => '原生端已接收',
+        'native_accepted' =>
+          operation == 'manage/compact' ? '已提交上下文压缩' : '原生端已接收',
         'rejected' => '原生端已拒绝',
         _ => '原生端处理结果待确认',
       };

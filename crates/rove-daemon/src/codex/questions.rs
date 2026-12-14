@@ -104,9 +104,15 @@ fn remove_answers(request: &mut HumanRequest, answers: &[Value]) -> bool {
     let before = rows.len();
     rows.retain(|q| {
         !answers.iter().any(|a| {
+            // Desktop may flatten the displayed multi-line title in its reply.
             a["questionItemId"] == q["id"]
-                && a["question"] == q["question"]
                 && a["answer"].is_string()
+                && a["question"]
+                    .as_str()
+                    .zip(q["question"].as_str())
+                    .is_some_and(|(sent, original)| {
+                        sent.split_whitespace().eq(original.split_whitespace())
+                    })
         })
     });
     rows.len() != before
@@ -132,13 +138,25 @@ impl Actor {
             return self.add_request(id, request).await;
         }
         let answers = replies(item);
-        if answers.is_empty() {
+        self.apply_answers(id, turn, &answers).await
+    }
+
+    async fn apply_answers(
+        &mut self,
+        id: &str,
+        turn: &str,
+        answers: &[Value],
+    ) -> Result<(), String> {
+        let Some(task) = self.tasks.get_mut(id) else {
+            return Ok(());
+        };
+        if answers.is_empty() || task.turn_id.as_deref().is_some_and(|t| t != turn) {
             return Ok(());
         }
         let mut resolved = Vec::new();
         let mut changed = false;
         for request in &mut task.requests {
-            if request.turn_id == turn && remove_answers(request, &answers) {
+            if request.turn_id == turn && remove_answers(request, answers) {
                 changed = true;
                 if request.questions.as_array().is_some_and(Vec::is_empty) {
                     resolved.push(request.id.clone());
@@ -162,15 +180,18 @@ impl Actor {
         turn: &str,
         page: &Value,
     ) -> Result<(), String> {
-        let mut answered = Vec::new();
         let Some(entries) = page["data"].as_array() else {
             return Ok(());
         };
-        for entry in entries.iter().take(24) {
-            if entry["turnId"] != turn || !entry["completedAtMs"].is_number() {
-                continue;
-            }
-            let item = &entry["item"];
+        let items = entries
+            .iter()
+            .take(24)
+            .filter(|entry| entry["turnId"] == turn && entry["completedAtMs"].is_number())
+            .map(|entry| &entry["item"]);
+        let answered: Vec<_> = items.clone().flat_map(replies).collect();
+        // A live request can already exist when the history page catches up.
+        self.apply_answers(id, turn, &answered).await?;
+        for item in items {
             if let Some(mut request) = question(item, turn) {
                 remove_answers(&mut request, &answered);
                 if request
@@ -186,8 +207,6 @@ impl Actor {
                     }
                     self.add_request(id, request).await?;
                 }
-            } else {
-                answered.extend(replies(item));
             }
         }
         Ok(())

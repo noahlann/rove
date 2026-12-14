@@ -29,6 +29,7 @@ mod identity;
 mod operations;
 mod stream;
 mod terminal;
+mod voice;
 mod web;
 mod windows_notify;
 pub use windows_notify::start_windows_notify;
@@ -46,6 +47,7 @@ struct AppState {
     identity: identity::Identity,
     permits: Arc<Semaphore>,
     stream_permits: Arc<Semaphore>,
+    voice: Arc<voice::Voice>,
     codex: Option<CodexHandle>,
 }
 
@@ -70,9 +72,12 @@ pub fn app_with_codex(
         store,
         permits: Arc::new(Semaphore::new(REQUEST_CONCURRENCY)),
         stream_permits: Arc::new(Semaphore::new(8)),
+        voice: Arc::new(voice::Voice::from_env()),
         codex,
     };
     let private = Router::new()
+        .route("/v1/voice", get(voice::capabilities))
+        .route("/v1/voice/transcribe", post(voice::transcribe))
         .route("/v1/observations", get(hooks::list))
         .route(
             "/v1/permissions/{id}",
@@ -107,6 +112,7 @@ pub fn app_with_codex(
         .route("/v1/notifications/{id}", get(push::notice))
         .route("/v1/push/route/{route}", get(push::resolve))
         .route("/v1/push/device", get(push::status).post(push::register))
+        .route("/v1/push/test-requests", get(push::test_requests))
         .route("/v1/notifications/{id}/read", post(identity::read_notice))
         .route(
             "/v1/settings",

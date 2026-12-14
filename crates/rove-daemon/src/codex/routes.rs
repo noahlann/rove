@@ -49,7 +49,7 @@ pub(crate) async fn manage(
 ) -> Result<(StatusCode, Json<WorkReceipt>), ApiError> {
     if !matches!(
         operation.as_str(),
-        "rename" | "archive" | "unarchive" | "fork" | "revert" | "goal-set" | "goal-clear" | "settings"
+        "rename" | "archive" | "unarchive" | "fork" | "revert" | "goal-set" | "goal-clear" | "settings" | "compact"
     ) {
         return Err(CodexError::Invalid("Unknown session operation".into()).into());
     }

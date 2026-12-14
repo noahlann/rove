@@ -35,10 +35,12 @@ class RovePlatformBridge {
     PushRoute link,
     String text, {
     bool cancel = false,
+    bool sound = true,
   }) => _channel.invokeMethod<void>('localNotice', {
     'route': link.route,
     'machine': link.machine,
     'text': text,
+    'sound': sound,
     'cancel': cancel,
   });
 
@@ -62,6 +64,17 @@ class RovePlatformBridge {
 
   Future<bool> notificationEnabled() async =>
       await _channel.invokeMethod<bool>('notificationEnabled') ?? false;
+
+  Future<Map<String, bool>> notificationPresentation() async {
+    try {
+      return await _channel.invokeMapMethod<String, bool>(
+            'notificationPresentation',
+          ) ??
+          {};
+    } on MissingPluginException {
+      return {};
+    }
+  }
 
   void listen(Future<void> Function(String)? handler) {
     _channel.setMethodCallHandler(

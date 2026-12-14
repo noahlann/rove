@@ -171,8 +171,20 @@ function receiveNotification(notice, live = false) {
   if (state.notificationSeen.size > 256) state.notificationSeen.delete(state.notificationSeen.values().next().value);
   renderNotifications();
   const enabled = notice.status === "open" ? state.preferences.notify_waiting : !["obsolete","resolved"].includes(notice.status) && state.preferences.notify_finished;
-  if (live && !seen && enabled && document.hidden && "Notification" in window && Notification.permission === "granted") {
-    const notification = new Notification(`Rove · ${notice.result_title || notificationTitle(notice)}`, { body: notice.summary || "打开工作台查看最新状态。", tag: notice.id });
+  if (live && !seen && enabled && notice.read_at_ms == null && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    const sound = notice.notify_sound ?? state.preferences.notify_sound ?? true;
+    let notification;
+    try {
+      notification = new Notification(`Rove · ${notice.result_title || notificationTitle(notice)}`, {
+        body: notice.summary || "打开工作台查看最新状态。",
+        tag: `rove:${notice.route || notice.id}`,
+        silent: !sound,
+        renotify: false,
+      });
+    } catch {
+      $("browser-notification-state").textContent = "此浏览器无法显示系统通知";
+      return;
+    }
     notification.onclick = () => { window.focus(); if (!$("notifications-dialog").open) $("notifications-dialog").showModal(); openNotice(notice).catch(e=>$("notification-state").textContent=e.message); notification.close(); };
   }
 }
@@ -192,6 +204,7 @@ async function loadSettings() {
   try {
     const settings = await api("/v1/settings"); state.preferences = settings.notifications;
     $("notify-waiting").checked = state.preferences.notify_waiting; $("notify-finished").checked = state.preferences.notify_finished;
+    $("notify-sound").checked = state.preferences.notify_sound !== false;
     for (const input of $("notification-preferences").elements) input.disabled = !state.identity.admin;
     $("workspace-settings").hidden = $("device-settings").hidden = !state.identity.admin;
     $("diagnostic-values").replaceChildren();
@@ -273,5 +286,16 @@ $("ticket-form").addEventListener("submit", async event => {
 });
 $("copy-ticket").addEventListener("click", async () => { try { await navigator.clipboard.writeText($("issued-ticket").value); $("settings-state").textContent = "票据已复制。"; } catch { $("issued-ticket").select(); $("settings-state").textContent = "请复制已选中的票据。"; } });
 $("pair-form").addEventListener("submit", async event => { event.preventDefault(); const button = $("pair-form").querySelector("button"); button.disabled = true; try { const paired = await api("/v1/pairing/exchange", { ticket: $("pair-ticket").value.trim(), name: $("pair-name").value.trim() }); $("pair-ticket").value = ""; $("access-key").value = paired.token; $("login-form").requestSubmit(); } catch (error) { $("pair-error").textContent = error.message; } finally { button.disabled = false; } });
-$("notification-preferences").addEventListener("submit", async event => { event.preventDefault(); try { const result = await api("/v1/settings", { notify_waiting: $("notify-waiting").checked, notify_finished: $("notify-finished").checked }); state.preferences = result.notifications; $("settings-state").textContent = "通知偏好已保存。"; } catch (error) { $("settings-state").textContent = error.message; } });
+$("notification-preferences").addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    const result = await api("/v1/settings", {
+      notify_waiting: $("notify-waiting").checked,
+      notify_finished: $("notify-finished").checked,
+      notify_sound: $("notify-sound").checked,
+    });
+    state.preferences = result.notifications;
+    $("settings-state").textContent = "通知偏好已保存。";
+  } catch (error) { $("settings-state").textContent = error.message; }
+});
 $("enable-browser-notifications").addEventListener("click", async () => { if (!("Notification" in window)) return; await Notification.requestPermission(); loadSettings(); });

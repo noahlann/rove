@@ -67,19 +67,25 @@ class RoveStatus extends StatelessWidget {
         : active
         ? (dark ? const Color(0xFF85D3AC) : const Color(0xFF238359))
         : Theme.of(context).colorScheme.onSurfaceVariant;
-    return Container(
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 160);
+    return AnimatedContainer(
+      duration: duration,
+      curve: Curves.easeOut,
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: .09),
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Text(
-        label,
+      child: AnimatedDefaultTextStyle(
+        duration: duration,
         style: TextStyle(
           color: color,
           fontSize: 12,
           fontWeight: FontWeight.w500,
         ),
+        child: Text(label),
       ),
     );
   }
@@ -126,10 +132,54 @@ class RoveSegmentedChoice<T> extends StatelessWidget {
     required this.values,
     required this.selected,
     required this.onChanged,
+    this.pages,
+    this.firstPage = 0,
   });
   final Map<T, String> values;
   final T selected;
   final ValueChanged<T>? onChanged;
+  final PageController? pages;
+  final int firstPage;
+
+  Widget _indicator(BuildContext context, PageController controller) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final selectedIndex = values.keys.toList().indexOf(selected);
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: FractionallySizedBox(
+            widthFactor: 1 / values.length,
+            heightFactor: 1,
+            child: AnimatedBuilder(
+              animation: controller,
+              child: DecoratedBox(
+                key: const ValueKey('segment-indicator'),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surface,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              builder: (context, child) {
+                final page = !reduceMotion && controller.hasClients
+                    ? controller.page
+                    : null;
+                final offset = page == null
+                    ? selectedIndex.toDouble()
+                    : (page - firstPage).clamp(0.0, values.length - 1.0);
+                return FractionalTranslation(
+                  translation: Offset(rtl ? -offset : offset, 0),
+                  child: child,
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -139,38 +189,47 @@ class RoveSegmentedChoice<T> extends StatelessWidget {
         color: scheme.surfaceContainerHighest.withValues(alpha: .65),
         borderRadius: BorderRadius.circular(14),
       ),
-      child: Row(
-        children: values.entries
-            .map(
-              (entry) => Expanded(
-                child: Semantics(
-                  selected: selected == entry.key,
-                  child: TextButton(
-                    onPressed: onChanged == null
-                        ? null
-                        : () => onChanged!(entry.key),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 10,
-                      ),
-                      backgroundColor: selected == entry.key
-                          ? scheme.surface
-                          : Colors.transparent,
-                      foregroundColor: selected == entry.key
-                          ? scheme.onSurface
-                          : scheme.onSurfaceVariant,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
+      child: Stack(
+        children: [
+          if (pages != null) _indicator(context, pages!),
+          Row(
+            children: values.entries
+                .map(
+                  (entry) => Expanded(
+                    child: Semantics(
+                      selected: selected == entry.key,
+                      child: TextButton(
+                        onPressed: onChanged == null
+                            ? null
+                            : () => onChanged!(entry.key),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 10,
+                          ),
+                          backgroundColor:
+                              pages == null && selected == entry.key
+                              ? scheme.surface
+                              : Colors.transparent,
+                          animationDuration: pages == null
+                              ? null
+                              : Duration.zero,
+                          foregroundColor: selected == entry.key
+                              ? scheme.onSurface
+                              : scheme.onSurfaceVariant,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                        child: Text(entry.value, textAlign: TextAlign.center),
                       ),
                     ),
-                    child: Text(entry.value, textAlign: TextAlign.center),
                   ),
-                ),
-              ),
-            )
-            .toList(),
+                )
+                .toList(),
+          ),
+        ],
       ),
     );
   }

@@ -1,12 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/services.dart' show MissingPluginException;
+import 'package:flutter/services.dart'
+    show MissingPluginException, PlatformException;
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show Drag;
 import 'package:flutter/foundation.dart';
 import '../../core/controller.dart';
 import '../../core/transport.dart';
 import '../../core/attachments.dart';
 import '../../native/platform_bridge.dart';
+import '../../native/web_alerts_stub.dart'
+    if (dart.library.js_interop) '../../native/web_alerts.dart'
+    as browser;
 import '../../domain/view_models.dart' show RequestLink;
 import '../../design/widgets.dart';
 import 'task_page.dart';
@@ -152,6 +157,84 @@ String sessionTitle(Json task) {
   return preview.isEmpty ? '未命名会话' : preview;
 }
 
+// One pager follows the visible tab order; only a boundary changes groups.
+enum _HomePage {
+  live(0),
+  history(0),
+  archived(0),
+  requests(1),
+  notices(1),
+  machine(2);
+
+  const _HomePage(this.tab);
+  final int tab;
+  bool get isHistory => this == history || this == archived;
+}
+
+class _HistoryPage {
+  List<Json> items = [];
+  String? next;
+  bool loading = false;
+  int version = 0;
+}
+
+class _SwipeHeader extends StatefulWidget {
+  const _SwipeHeader({
+    required this.child,
+    required this.pages,
+    required this.onPage,
+  });
+  final Widget child;
+  final PageController pages;
+  final ValueChanged<_HomePage> onPage;
+
+  @override
+  State<_SwipeHeader> createState() => _SwipeHeaderState();
+}
+
+class _SwipeHeaderState extends State<_SwipeHeader> {
+  double _distance = 0;
+  int _start = 0;
+  Drag? _drag;
+
+  void _begin(DragStartDetails details) {
+    _start = widget.pages.page!.round();
+    _distance = 0;
+    _drag = widget.pages.position.drag(details, () => _drag = null);
+  }
+
+  void _finish(DragEndDetails details) {
+    if (_drag == null) return;
+    final velocity = details.primaryVelocity ?? 0;
+    if (_distance.abs() < 24 && velocity.abs() < 350) {
+      _drag!.end(details);
+      return;
+    }
+    final left = (velocity.abs() >= 350 ? velocity : _distance) < 0;
+    final forward = left == (Directionality.of(context) == TextDirection.ltr);
+    final next = (_start + (forward ? 1 : -1)).clamp(
+      0,
+      _HomePage.values.length - 1,
+    );
+    // Starting the snap releases the current ScrollPosition drag.
+    widget.onPage(_HomePage.values[next]);
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    excludeFromSemantics: true,
+    onHorizontalDragStart: _begin,
+    onHorizontalDragUpdate: (details) {
+      _distance += details.delta.dx;
+      _drag?.update(details);
+    },
+    onHorizontalDragCancel: () => _drag?.cancel(),
+    onHorizontalDragEnd: _finish,
+    child: widget.child,
+  );
+}
+
 class LiveHome extends StatefulWidget {
   const LiveHome({
     super.key,
@@ -166,17 +249,25 @@ class LiveHome extends StatefulWidget {
 
 class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
   RoveController get c => widget.controller;
-  int _tab = 0, _historyVersion = 0;
-  bool _inbox = false, _searching = false;
+  final _pages = PageController(keepPage: false);
+  _HomePage _active = _HomePage.live, _lastSession = _HomePage.live;
+  _HomePage _settled = _HomePage.live;
+  _HomePage? _lastInbox;
+  int get _tab => _active.tab;
+  bool _searching = false;
   final _search = TextEditingController();
-  String _query = '', _filter = 'all', _source = 'live';
-  List<Json> _history = [];
-  String? _next, _localError;
-  bool _loading = false;
+  final _searchFocus = FocusNode();
+  String _query = '', _filter = 'all';
+  final _history = <_HomePage, _HistoryPage>{};
+  String? _localError;
   bool _taskOpen = false;
   static const bridge = RovePlatformBridge();
   bool _pushEnabled = false, _syncing = false;
   bool _localEnabled = false, _canLocal = false, _permission = false;
+  bool? _banner, _systemSound;
+  bool _pushSupported = true;
+  String? _bannerError;
+  bool _openingSettings = false;
   String? _alertError;
   final _queue = <String, Json>{};
   bool _publishing = false;
@@ -317,10 +408,26 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
           _ => '本轮已停止',
         };
         try {
+          final sound =
+              (notice['notify_sound'] ?? prefs?['notify_sound']) != false;
+          if (kIsWeb) {
+            if (!cancel) {
+              browser.notify(
+                route,
+                text,
+                sound: sound,
+                onTap: () {
+                  if (mounted) _showNotice(field(notice, 'id'));
+                },
+              );
+            }
+            continue;
+          }
           await bridge.localNotice(
             (machine: field(c.identity, 'machine_id'), route: route),
             text,
             cancel: cancel,
+            sound: sound,
           );
         } catch (e) {
           if (mounted && !cancel) setState(() => _alertError = e.toString());
@@ -337,6 +444,12 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       _alertError = null;
     });
     try {
+      if (kIsWeb) {
+        _permission = await browser.setEnabled(enable);
+        _localEnabled = enable && _permission;
+        if (enable && !_permission) _alertError = '浏览器通知权限未允许';
+        return;
+      }
       if (enable) {
         _permission = await bridge.requestNotificationPermission();
         if (!_permission) {
@@ -345,6 +458,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
         }
       }
       _localEnabled = await bridge.localAlerts(enabled: enable);
+      await _readBanner();
       if (!enable) _queue.clear();
     } catch (e) {
       _alertError = e.toString();
@@ -375,6 +489,10 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     c.onNotice = _notice;
+    if (kIsWeb) {
+      _canLocal = browser.supported;
+      _localEnabled = _permission = browser.enabled;
+    }
     if (!kIsWeb) {
       _loadDisplay();
       bridge.listen((event) async {
@@ -404,6 +522,34 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       c.pause();
   }
 
+  Future<void> _readBanner() async {
+    if (!_canLocal) return;
+    try {
+      final presentation = await bridge.notificationPresentation();
+      _banner = presentation['banner'];
+      _systemSound = presentation['sound'];
+      _pushSupported = presentation['pushSupported'] != false;
+      _bannerError = null;
+    } on PlatformException catch (e) {
+      _banner = null;
+      _systemSound = null;
+      _bannerError = '无法读取提醒设置：${e.message ?? e.code}';
+    }
+  }
+
+  Future<void> _notificationSettings() async {
+    if (_openingSettings || _syncing) return;
+    setState(() => _openingSettings = true);
+    try {
+      await bridge.openNotificationSettings();
+      if (mounted) await _syncPush();
+    } catch (e) {
+      _bannerError = '无法打开系统设置：$e';
+    } finally {
+      if (mounted) setState(() => _openingSettings = false);
+    }
+  }
+
   Future<void> _syncPush({bool? enable, bool? preview}) async {
     if (_syncing || !mounted) return;
     setState(() => _syncing = true);
@@ -413,10 +559,12 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
           _localEnabled = await bridge.localAlerts();
           _canLocal = true;
           _permission = await bridge.notificationEnabled();
+          await _readBanner();
         } on MissingPluginException {
           _canLocal = false;
         }
       }
+      if (!mounted || !_pushSupported) return;
       final info = await c.transport.request('/v1/push/device');
       if (!mounted) return;
       _previewSupported = info.containsKey('preview');
@@ -449,6 +597,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       final allowed = enable == true
           ? await bridge.requestNotificationPermission()
           : await bridge.notificationEnabled();
+      _permission = allowed;
+      if (enable == true) await _readBanner();
       if (!allowed) {
         if (_pushEnabled)
           await c.transport.request(
@@ -470,7 +620,12 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       );
       if (preview != null) _pushPreview = preview;
       _pushEnabled = true;
-      _pushStatus = info['test'] == true ? '已注册 · 测试通道' : '已注册';
+      _pushStatus = [
+        '已注册',
+        if (info['test'] == true) '测试通道',
+        if (info['requested_category'] == 'WORK') '请求类别：工作事项',
+        if (info['requested_category'] == 'MARKETING') '请求营销类提醒',
+      ].join(' · ');
     } catch (e) {
       _pushStatus = '同步失败：$e';
     } finally {
@@ -666,6 +821,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     if (!kIsWeb) bridge.listen(null);
     _queue.clear();
     WidgetsBinding.instance.removeObserver(this);
+    _pages.dispose();
+    _searchFocus.dispose();
     _search.dispose();
     c.dispose();
     super.dispose();
@@ -695,25 +852,78 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _historyPage({bool next = false}) async {
-    final version = ++_historyVersion;
-    setState(() => _loading = true);
-    try {
-      final page = await c.transport.request(
-        '/v1/workbench/history?${Uri(queryParameters: {if (_query.isNotEmpty) 'search': _query, if (_source == 'archived') 'archived': 'true', if (next && _next != null) 'cursor': _next!}).query}',
+  void _go(int tab, int pending) {
+    _showPage(switch (tab) {
+      0 => _lastSession,
+      1 => _lastInbox ?? (pending > 0 ? _HomePage.requests : _HomePage.notices),
+      _ => _HomePage.machine,
+    });
+  }
+
+  void _showPage(_HomePage page) {
+    final index = page.index;
+    if ((page.tab != _tab && (_pages.page! - index).abs() > 1) ||
+        MediaQuery.disableAnimationsOf(context)) {
+      _pages.jumpToPage(index);
+    } else {
+      _pages.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
       );
-      if (mounted && version == _historyVersion)
-        setState(() {
-          _history = objects(page['items']);
-          _next =
-              page['next_cursor']?.toString() ?? page['nextCursor']?.toString();
-        });
+    }
+  }
+
+  void _pageChanged(int index) {
+    final page = _HomePage.values[index];
+    if (_active != page) setState(() => _active = page);
+  }
+
+  // The indicator tracks pixels; only a committed page may trigger I/O.
+  bool _pageSettled(ScrollEndNotification event) {
+    if (event.depth != 0 || event.metrics is! PageMetrics) return false;
+    final page = (event.metrics as PageMetrics).page;
+    if (page == null || (page - page.round()).abs() > 0.001) return false;
+    final target = _HomePage.values[page.round()];
+    if (target == _settled) return false;
+    final changedTab = target.tab != _settled.tab;
+    if (changedTab) _searchFocus.unfocus();
+    _settled = target;
+    if (target.tab == 0) _lastSession = target;
+    if (target.tab == 1) _lastInbox = target;
+    if (changedTab && _cleanupResult != null)
+      setState(() => _cleanupResult = null);
+    if (target.isHistory) unawaited(_historyPage(target));
+    if (changedTab && target.tab == 1) unawaited(_reloadNotices());
+    return false;
+  }
+
+  Future<void> _historyPage(_HomePage source, {bool next = false}) async {
+    assert(source.isHistory);
+    final state = _history.putIfAbsent(source, _HistoryPage.new);
+    final version = ++state.version;
+    bool current() =>
+        mounted && _history[source] == state && version == state.version;
+    setState(() => state.loading = true);
+    try {
+      final uri = Uri(
+        path: '/v1/workbench/history',
+        queryParameters: {
+          if (_query.isNotEmpty) 'search': _query,
+          if (source == _HomePage.archived) 'archived': 'true',
+          if (next && state.next != null) 'cursor': state.next!,
+        },
+      );
+      final page = await c.transport.request(uri.toString());
+      if (current()) {
+        state.items = objects(page['items']);
+        state.next =
+            page['next_cursor']?.toString() ?? page['nextCursor']?.toString();
+      }
     } catch (e) {
-      if (mounted && version == _historyVersion)
-        setState(() => _localError = e.toString());
+      if (current() && source == _active) _localError = e.toString();
     } finally {
-      if (mounted && version == _historyVersion)
-        setState(() => _loading = false);
+      if (current()) setState(() => state.loading = false);
     }
   }
 
@@ -775,6 +985,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                     n['kind'] == 'native_permission' && n['status'] == 'open',
               )
               .length;
+      void go(int tab) => _go(tab, pending);
       final badge = pending > 0 ? pending : c.unreadCount;
       final destinations = [
         const NavigationDestination(
@@ -800,70 +1011,6 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
           selectedIcon: Icon(Icons.desktop_windows_rounded),
           label: '电脑',
         ),
-      ];
-      void go(int index) {
-        setState(() {
-          _tab = index;
-          _cleanupResult = null;
-          if (index == 1) _inbox = pending == 0;
-        });
-        if (index == 1) unawaited(_reloadNotices());
-      }
-
-      final actions = <Widget>[
-        if (_tab == 0) ...[
-          IconButton(
-            tooltip: _searching ? '收起搜索' : '搜索会话',
-            icon: Icon(_searching ? Icons.close : Icons.search_rounded),
-            onPressed: () {
-              setState(() {
-                _searching = !_searching;
-                if (!_searching) {
-                  _search.clear();
-                  _query = '';
-                }
-              });
-              if (!_searching && _source != 'live') _historyPage();
-            },
-          ),
-          IconButton(
-            tooltip: '接回终端',
-            icon: const Icon(Icons.terminal_rounded),
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute<void>(
-                builder: (_) => TerminalPage(controller: c),
-              ),
-            ),
-          ),
-        ],
-        if (_tab == 1 && _inbox && c.control && c.notifications.isNotEmpty)
-          IconButton(
-            tooltip: '清理通知',
-            icon: const Icon(Icons.delete_sweep_outlined),
-            onPressed: c.clearingNotices || c.fetchingNotices || _readingAll
-                ? null
-                : () => _clearHistory(),
-          ),
-        if (_tab == 2)
-          IconButton(
-            tooltip: '切换主题',
-            onPressed: widget.onToggleTheme,
-            icon: const Icon(Icons.contrast_rounded),
-          ),
-        if (_tab != 0)
-          IconButton(
-            tooltip: '刷新',
-            onPressed: () async {
-              if (_tab == 1 && _inbox) return _reloadNotices();
-              try {
-                await c.refresh();
-              } catch (e) {
-                if (mounted) setState(() => _localError = e.toString());
-              }
-            },
-            icon: const Icon(Icons.refresh_rounded),
-          ),
       ];
       return Scaffold(
         body: SafeArea(
@@ -912,86 +1059,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
-              Expanded(
-                child: RovePageWidth(
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(24, wide ? 32 : 20, 12, 8),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    ['会话', '待处理', '我的电脑'][_tab],
-                                    style: theme.textTheme.headlineLarge,
-                                  ),
-                                ),
-                                ...actions,
-                              ],
-                            ),
-                            if (_tab == 1)
-                              Padding(
-                                padding: const EdgeInsets.only(
-                                  top: 16,
-                                  right: 12,
-                                ),
-                                child: RoveSegmentedChoice<bool>(
-                                  values: {
-                                    false: pending == 0
-                                        ? '请求'
-                                        : '请求 · $pending',
-                                    true: c.unreadCount == 0
-                                        ? '通知'
-                                        : '通知 · ${c.unreadCount}',
-                                  },
-                                  selected: _inbox,
-                                  onChanged: (v) => setState(() => _inbox = v),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (!c.connected ||
-                          c.error != null ||
-                          _localError != null)
-                        MaterialBanner(
-                          content: Text(_localError ?? c.error ?? '正在连接电脑…'),
-                          actions: [
-                            if (_pending != null)
-                              TextButton(
-                                onPressed: () => _showNotice(_pending!),
-                                child: const Text('重试通知'),
-                              ),
-                            TextButton(
-                              onPressed: () {
-                                setState(() => _localError = null);
-                                c.refresh();
-                              },
-                              child: const Text('重新连接'),
-                            ),
-                          ],
-                        ),
-                      Expanded(
-                        child: switch (_tab) {
-                          0 => RefreshIndicator(
-                            onRefresh: () async {
-                              await c.refresh();
-                              if (_source != 'live' && mounted)
-                                await _historyPage();
-                            },
-                            child: _sessions(),
-                          ),
-                          1 => _inbox ? _notices() : _attention(),
-                          _ => _machine(),
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+              Expanded(child: RovePageWidth(child: _page(_tab, pending, wide))),
             ],
           ),
         ),
@@ -1005,6 +1073,9 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
         bottomNavigationBar: wide
             ? null
             : NavigationBar(
+                animationDuration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 150),
                 selectedIndex: _tab,
                 onDestinationSelected: go,
                 destinations: destinations,
@@ -1012,16 +1083,218 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       );
     },
   );
-  Widget _sessions() {
+
+  Widget _page(int index, int pending, bool wide) {
+    final theme = Theme.of(context);
+    final inbox = _active == _HomePage.notices;
+    final actions = <Widget>[
+      if (index == 0) ...[
+        IconButton(
+          tooltip: _searching ? '收起搜索' : '搜索会话',
+          icon: Icon(_searching ? Icons.close : Icons.search_rounded),
+          onPressed: () {
+            setState(() {
+              _searching = !_searching;
+              if (_searching) {
+                _searchFocus.requestFocus();
+              } else {
+                _search.clear();
+                _history.clear();
+                _query = '';
+              }
+            });
+            if (!_searching && _active.isHistory) _historyPage(_active);
+          },
+        ),
+        IconButton(
+          tooltip: '接回终端',
+          icon: const Icon(Icons.terminal_rounded),
+          onPressed: () => Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => TerminalPage(controller: c),
+            ),
+          ),
+        ),
+      ],
+      if (index == 1 && inbox && c.control && c.notifications.isNotEmpty)
+        IconButton(
+          tooltip: '清理通知',
+          icon: const Icon(Icons.delete_sweep_outlined),
+          onPressed: c.clearingNotices || c.fetchingNotices || _readingAll
+              ? null
+              : () => _clearHistory(),
+        ),
+      if (index == 2)
+        IconButton(
+          tooltip: '切换主题',
+          onPressed: widget.onToggleTheme,
+          icon: const Icon(Icons.contrast_rounded),
+        ),
+      if (index != 0)
+        IconButton(
+          tooltip: '刷新',
+          onPressed: () async {
+            if (index == 1 && inbox) return _reloadNotices();
+            try {
+              await c.refresh();
+            } catch (e) {
+              if (mounted) setState(() => _localError = e.toString());
+            }
+          },
+          icon: const Icon(Icons.refresh_rounded),
+        ),
+    ];
+    final header = Column(
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(24, wide ? 32 : 20, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: index == 0 && _searching
+                        ? TextField(
+                            controller: _search,
+                            focusNode: _searchFocus,
+                            textInputAction: TextInputAction.search,
+                            decoration: InputDecoration(
+                              hintText: '搜索会话或项目',
+                              prefixIcon: const Icon(Icons.search),
+                              fillColor: Theme.of(context).colorScheme.surface,
+                            ),
+                            onChanged: (value) => setState(() {
+                              _query = value;
+                              _history.removeWhere(
+                                (page, _) => page != _active,
+                              );
+                            }),
+                            onSubmitted: (_) {
+                              if (_active.isHistory) _historyPage(_active);
+                            },
+                          )
+                        : Text(
+                            ['会话', '待处理', '我的电脑'][index],
+                            style: theme.textTheme.headlineLarge,
+                          ),
+                  ),
+                  ...actions,
+                ],
+              ),
+              if (index == 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12, right: 12),
+                  child: RoveSegmentedChoice<_HomePage>(
+                    pages: _pages,
+                    values: const {
+                      _HomePage.live: '当前',
+                      _HomePage.history: '历史',
+                      _HomePage.archived: '归档',
+                    },
+                    selected: _active,
+                    onChanged: _showPage,
+                  ),
+                ),
+              if (index == 1)
+                Padding(
+                  padding: const EdgeInsets.only(top: 16, right: 12),
+                  child: RoveSegmentedChoice<_HomePage>(
+                    pages: _pages,
+                    firstPage: _HomePage.requests.index,
+                    values: {
+                      _HomePage.requests: pending == 0 ? '请求' : '请求 · $pending',
+                      _HomePage.notices: c.unreadCount == 0
+                          ? '通知'
+                          : '通知 · ${c.unreadCount}',
+                    },
+                    selected: _active,
+                    onChanged: _showPage,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (!c.connected || c.error != null || _localError != null)
+          MaterialBanner(
+            content: Text(_localError ?? c.error ?? '正在连接电脑…'),
+            actions: [
+              if (_pending != null)
+                TextButton(
+                  onPressed: () => _showNotice(_pending!),
+                  child: const Text('重试通知'),
+                ),
+              TextButton(
+                onPressed: () {
+                  setState(() => _localError = null);
+                  c.refresh();
+                },
+                child: const Text('重新连接'),
+              ),
+            ],
+          ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => Column(
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: constraints.maxHeight * 0.68,
+            ),
+            child: _SwipeHeader(
+              pages: _pages,
+              onPage: _showPage,
+              child: SingleChildScrollView(primary: false, child: header),
+            ),
+          ),
+          Expanded(
+            child: NotificationListener<ScrollEndNotification>(
+              onNotification: _pageSettled,
+              child: PageView.builder(
+                controller: _pages,
+                onPageChanged: _pageChanged,
+                itemCount: _HomePage.values.length,
+                itemBuilder: (context, index) => _body(_HomePage.values[index]),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _body(_HomePage page) {
+    if (page == _HomePage.machine) return _machine();
+    if (page == _HomePage.requests) return _attention();
+    if (page == _HomePage.notices) return _notices();
+    return RefreshIndicator(
+      onRefresh: () async {
+        await c.refresh();
+        if (mounted && page.isHistory && _active == page)
+          await _historyPage(page);
+      },
+      child: _sessions(page),
+    );
+  }
+
+  Widget _sessions(_HomePage source) {
+    final history = _history[source];
+    final loading = source.isHistory && (history == null || history.loading);
+    final live = source == _HomePage.live;
     final list =
-        (_source == 'live' ? c.tasks.where(isCurrentSession) : _history)
+        (live
+                ? c.tasks.where(isCurrentSession)
+                : history?.items ?? const <Json>[])
             .where(
               (task) =>
                   (_query.isEmpty ||
                       '${task['title']} ${task['id']} ${task['workspace']}'
                           .toLowerCase()
                           .contains(_query.toLowerCase())) &&
-                  (_filter == 'all' ||
+                  (!live ||
+                      _filter == 'all' ||
                       _filter == 'attention' &&
                           (task['pending_count'] as num? ?? 0) > 0 ||
                       _filter == 'running' &&
@@ -1035,7 +1308,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             )
             .toList();
     return CustomScrollView(
-      key: PageStorageKey('sessions-$_source'),
+      key: PageStorageKey('sessions-${source.name}'),
+      primary: false,
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
         SliverPadding(
@@ -1043,45 +1317,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
           sliver: SliverToBoxAdapter(
             child: Column(
               children: [
-                if (_searching)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: TextField(
-                      controller: _search,
-                      autofocus: true,
-                      textInputAction: TextInputAction.search,
-                      decoration: InputDecoration(
-                        hintText: '搜索会话或项目',
-                        prefixIcon: const Icon(Icons.search),
-                        fillColor: Theme.of(context).colorScheme.surface,
-                      ),
-                      onChanged: (value) => setState(() => _query = value),
-                      onSubmitted: (_) {
-                        if (_source != 'live') _historyPage();
-                      },
-                    ),
-                  ),
-                RoveSegmentedChoice<String>(
-                  values: const {
-                    'live': '当前',
-                    'history': '历史',
-                    'archived': '归档',
-                  },
-                  selected: _source,
-                  onChanged: (source) {
-                    if (_source == source) return;
-                    setState(() {
-                      _source = source;
-                      _filter = 'all';
-                      _history = [];
-                      _next = null;
-                      _loading = false;
-                      _historyVersion++;
-                    });
-                    if (source != 'live') _historyPage();
-                  },
-                ),
-                if (_source == 'live' &&
+                if (live &&
                     c.tasks.any(
                       (task) => (task['pending_count'] as num? ?? 0) > 0,
                     ))
@@ -1095,10 +1331,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                         title: const Text('有工作需要你处理'),
                         subtitle: const Text('查看审批与待回答的问题'),
                         trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => setState(() {
-                          _tab = 1;
-                          _inbox = false;
-                        }),
+                        onTap: () => _showPage(_HomePage.requests),
                       ),
                     ),
                   ),
@@ -1107,15 +1340,15 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                   children: [
                     Expanded(
                       child: Text(
-                        _source == 'live'
+                        live
                             ? '最近会话'
-                            : _source == 'history'
+                            : source == _HomePage.history
                             ? '历史会话'
                             : '已归档',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
-                    if (_source == 'live')
+                    if (live)
                       PopupMenuButton<String>(
                         tooltip: '筛选会话',
                         initialValue: _filter,
@@ -1159,38 +1392,31 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             ),
           ),
         ),
-        if (_loading)
-          const SliverToBoxAdapter(child: LinearProgressIndicator()),
-        if (list.isEmpty && !_loading)
+        if (loading) const SliverToBoxAdapter(child: LinearProgressIndicator()),
+        if (list.isEmpty && !loading)
           SliverFillRemaining(
             hasScrollBody: false,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 RoveIconTile(
-                  _source == 'live'
+                  live
                       ? Icons.chat_bubble_outline_rounded
                       : Icons.history_rounded,
                   size: 64,
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  _query.isNotEmpty || _filter != 'all'
+                  _query.isNotEmpty || (live && _filter != 'all')
                       ? '没有匹配的会话'
-                      : _source == 'live'
+                      : live
                       ? '暂无进行中的会话'
                       : '没有会话记录',
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
-                if (_source == 'live')
+                if (live)
                   TextButton(
-                    onPressed: () {
-                      setState(() {
-                        _source = 'history';
-                        _filter = 'all';
-                      });
-                      _historyPage();
-                    },
+                    onPressed: () => _showPage(_HomePage.history),
                     child: const Text('浏览历史会话'),
                   ),
                 const SizedBox(height: 76),
@@ -1252,7 +1478,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                       ),
                       onTap: () => _open(
                         field(task, 'id'),
-                        archived: _source == 'archived',
+                        archived: source == _HomePage.archived,
                       ),
                     ),
                     if (index + 1 < list.length)
@@ -1263,10 +1489,12 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             );
           },
         ),
-        if (_source != 'live' && _next != null)
+        if (!live && history?.next != null)
           SliverToBoxAdapter(
             child: TextButton(
-              onPressed: _loading ? null : () => _historyPage(next: true),
+              onPressed: loading
+                  ? null
+                  : () => _historyPage(source, next: true),
               child: const Text('下一页'),
             ),
           ),
@@ -1291,6 +1519,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             message: '需要审批或回答时，会显示在这里。',
           )
         : ListView.builder(
+            key: const PageStorageKey('attention'),
+            primary: false,
             padding: const EdgeInsets.all(20),
             itemCount: rows.length,
             itemBuilder: (context, index) => Card(
@@ -1307,6 +1537,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
   }
 
   Widget _notices() => ListView.builder(
+    key: const PageStorageKey('notices'),
+    primary: false,
     padding: const EdgeInsets.all(20),
     itemCount: c.notifications.length + 2,
     itemBuilder: (context, position) {
@@ -1477,6 +1709,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     },
   );
   Widget _machine() => ListView(
+    key: const PageStorageKey('machine'),
+    primary: false,
     padding: const EdgeInsets.all(20),
     children: [
       Card(
@@ -1576,7 +1810,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             if (_canLocal && !_pushEnabled)
               SwitchListTile(
                 secondary: const Icon(Icons.notifications_outlined),
-                title: const Text('在线系统提醒'),
+                title: Text(kIsWeb ? '浏览器通知' : '在线系统提醒'),
                 subtitle: Text(
                   _alertError ??
                       (_pushEnabled
@@ -1588,7 +1822,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                 value: _localEnabled && _permission && !_pushEnabled,
                 onChanged: _syncing || _pushEnabled ? null : _setLocal,
               ),
-            if (!kIsWeb)
+            if (!kIsWeb && _pushSupported)
               SwitchListTile(
                 secondary: const Icon(Icons.notifications_active_outlined),
                 title: const Text('本机系统推送'),
@@ -1597,6 +1831,27 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                 onChanged: _syncing
                     ? null
                     : (value) => _syncPush(enable: value),
+              ),
+            if (!kIsWeb && _canLocal)
+              ListTile(
+                leading: const Icon(Icons.notifications_none_rounded),
+                title: const Text('系统通知与铃声'),
+                subtitle: Text(
+                  _bannerError ??
+                      (!_permission
+                          ? '系统通知已关闭'
+                          : _systemSound == null && _banner == null
+                          ? '在系统设置中查看提醒方式'
+                          : [
+                              if (_systemSound != null)
+                                _systemSound! ? '铃声已开启' : '铃声已关闭',
+                              if (_banner != null) _banner! ? '横幅已开启' : '横幅已关闭',
+                            ].join(' · ')),
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _openingSettings || _syncing
+                    ? null
+                    : _notificationSettings,
               ),
             if (!kIsWeb && _pushEnabled && _previewSupported)
               SwitchListTile(
@@ -1701,9 +1956,17 @@ class _SettingsPageState extends State<SettingsPage> {
                 for (final entry in {
                   'notify_waiting': '待处理提醒',
                   'notify_finished': '回合结束提醒',
+                  if ((c.settings['notifications'] as Map?)?.containsKey(
+                        'notify_sound',
+                      ) ==
+                      true)
+                    'notify_sound': '通知声音',
                 }.entries)
                   SwitchListTile(
                     title: Text(entry.value),
+                    subtitle: entry.key == 'notify_sound'
+                        ? const Text('此电脑连接的设备共用，实际响铃受系统设置限制')
+                        : null,
                     value:
                         (c.settings['notifications'] as Map?)?[entry.key] ==
                         true,
@@ -1715,13 +1978,15 @@ class _SettingsPageState extends State<SettingsPage> {
                                 c.settings['notifications'] as Map? ?? {},
                               );
                               preferences[entry.key] = value;
-                              c.settings = await c.transport.request(
+                              final saved = await c.transport.request(
                                 '/v1/settings',
                                 body: preferences,
                               );
-                              setState(() => _result = '设置已保存');
+                              c.settings.addAll(saved);
+                              if (mounted) setState(() => _result = '设置已保存');
                             } catch (e) {
-                              setState(() => _result = e.toString());
+                              if (mounted)
+                                setState(() => _result = e.toString());
                             }
                           },
                   ),
@@ -1786,7 +2051,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     onTap: () => showLicensePage(
                       context: context,
                       applicationName: 'Rove',
-                      applicationVersion: '0.1.0',
+                      applicationVersion: '1.0.1',
                     ),
                   ),
                   ListTile(
