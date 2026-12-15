@@ -69,6 +69,8 @@ pub struct WorkCommand {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +144,8 @@ struct Pending {
     text: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    // Omitted keeps the current tier; an explicit null clears it.
+    service_tier: Option<Option<String>>,
     collaboration_mode: Option<String>,
 }
 
@@ -605,6 +609,31 @@ impl Actor {
             .message_input(task_id.as_deref(), kind, command)
             .await?;
         let mut workspace = None;
+        let model = command.model.as_deref().or_else(|| {
+            self.tasks.get(task_id.as_deref()?).map(|t| t.model.as_str())
+        });
+        let catalog = self.models.iter().find(|m| match model {
+            Some(id) if !id.is_empty() => m["id"] == id,
+            _ => m["default"] == true,
+        });
+        if let Some(effort) = command.effort.as_deref() {
+            let advertised = catalog.and_then(|m| m["efforts"].as_array())
+                .is_some_and(|options| options.iter().any(|e| e["reasoningEffort"] == effort));
+            if effort.trim().is_empty() || effort.len() > 32 || effort.chars().any(char::is_control)
+                || (kind == "settings" && !advertised &&
+                    !matches!(effort,"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"|"persistant"|"persistent")) {
+                return Err(CodexError::Invalid("不支持的推理强度".into()));
+            }
+        }
+        let service_tier = match command.fast {
+            Some(true) => {
+                let tier = catalog.and_then(|m| m["fast_tier"].as_str())
+                    .ok_or_else(|| CodexError::Invalid("当前模型未提供 Fast，请刷新模型列表".into()))?;
+                Some(Some(tier.to_owned()))
+            }
+            Some(false) => Some(None),
+            None => None,
+        };
         let (method, params) = if kind == "create" {
             if self.tasks.len()
                 + self
@@ -623,6 +652,12 @@ impl Actor {
                 params["model"] = json!(model);
             }
             workspace = Some(selected);
+            if let Some(effort) = &command.effort {
+                params["config"] = json!({"model_reasoning_effort": effort});
+            }
+            if let Some(tier) = &service_tier {
+                params["serviceTier"] = json!(tier);
+            }
             ("thread/start", params)
         } else {
             if kind == "fork"
@@ -675,10 +710,10 @@ impl Actor {
                         params["model"]=json!(model);
                     }
                     if let Some(effort)=command.effort.as_deref(){
-                        if !matches!(effort,"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra") {
-                            return Err(CodexError::Invalid("不支持的推理强度".into()));
-                        }
                         params["effort"]=json!(effort);
+                    }
+                    if let Some(tier) = &service_tier {
+                        params["serviceTier"] = json!(tier);
                     }
                     if let Some(mode)=command.collaboration_mode.as_deref(){
                         if !matches!(mode,"default"|"plan"){
@@ -690,7 +725,7 @@ impl Actor {
                             "model":model,"reasoning_effort":command.effort.as_ref().or(task.effort.as_ref()),
                             "developer_instructions":null}});
                     }
-                    if command.model.is_none() && command.effort.is_none() && command.collaboration_mode.is_none(){
+                    if command.model.is_none() && command.effort.is_none() && command.collaboration_mode.is_none() && service_tier.is_none(){
                         return Err(CodexError::Invalid("没有要更新的设置".into()));
                     }
                     ("thread/settings/update",params)
@@ -828,6 +863,7 @@ impl Actor {
                     if self.shared && task.status == "running" {
                         if command.model.is_some()
                             || command.effort.is_some()
+                            || command.fast.is_some()
                             || command.collaboration_mode.is_some()
                         {
                             return Err(CodexError::Conflict(
@@ -855,10 +891,10 @@ impl Actor {
                             params["model"] = json!(model);
                         }
                         if let Some(effort) = &command.effort {
-                            if effort.is_empty() || effort.len() > 32 {
-                                return Err(CodexError::Invalid("Invalid reasoning effort".into()));
-                            }
                             params["effort"] = json!(effort);
+                        }
+                        if let Some(tier) = &service_tier {
+                            params["serviceTier"] = json!(tier);
                         }
                         if let Some(mode) = &command.collaboration_mode {
                             if !self.shared {
@@ -994,6 +1030,7 @@ impl Actor {
                 text: command.text.clone(),
                 model: command.model.clone(),
                 effort: command.effort.clone(),
+                service_tier,
                 collaboration_mode: command.collaboration_mode.clone(),
             }),
         })
@@ -1047,7 +1084,7 @@ impl Actor {
 
     fn publish_state(&mut self, id: &str) {
         if let Some(task) = self.tasks.get(id) {
-            self.publish(id, json!({"type":"state","task":task.summary(),"turn_id":task.turn_id,"requests":task.requests,"error":task.error,"collaboration_mode":task.collaboration_mode,"effort":task.effort,"token_usage":task.token_usage,"goal":task.goal}), true);
+            self.publish(id, json!({"type":"state","task":task.summary(),"turn_id":task.turn_id,"requests":task.requests,"error":task.error,"collaboration_mode":task.collaboration_mode,"effort":task.effort,"service_tier":task.service_tier,"token_usage":task.token_usage,"goal":task.goal}), true);
         }
     }
 

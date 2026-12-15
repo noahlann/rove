@@ -14,8 +14,24 @@ function updateAttentionCount() {
   const count = state.tasks.reduce((sum, task) => sum + task.pending_count, 0);
   $("attention-count").textContent = count; $("open-attention").classList.toggle("has-items", count > 0);
 }
+function selectedModel() {
+  const id = $("model").value || state.task?.model;
+  return state.models.find(model => id ? model.id === id : model.default);
+}
+function renderFast() {
+  const model = selectedModel();
+  const fast = $("fast");
+  const tier = state.task && (!$("model").value || state.task.model === $("model").value)
+    ? state.task.service_tier : model?.default_tier;
+  const active = Boolean(tier && (tier === model?.fast_tier || tier === "priority" || tier === "fast"));
+  fast.hidden = $("fast-label").hidden = !model?.fast_tier && !active;
+  if (fast.hidden) delete fast.dataset.override;
+  fast.checked = fast.dataset.override === undefined ? active : fast.dataset.override === "true";
+}
+$("fast").addEventListener("change", () => { $("fast").dataset.override = String($("fast").checked); });
 function renderEfforts() {
-  const selected = state.models.find(model => model.id === ($("model").value || state.task?.model));
+  const selected = selectedModel();
+  renderFast();
   const previous = $("effort").value;
   $("effort").replaceChildren(make("option", "", "沿用原生设置")); $("effort").firstChild.value = "";
   for (const effort of selected?.efforts || []) { const option = make("option", "", effort.reasoningEffort); option.value = effort.reasoningEffort; option.title = effort.description || ""; $("effort").append(option); }
@@ -30,7 +46,11 @@ async function loadCatalog() {
   renderEfforts();
   if (catalog.error) showError(new Error(catalog.error));
 }
-$("model").addEventListener("change", renderEfforts);
+$("model").addEventListener("change", () => {
+  delete $("fast").dataset.override;
+  $("effort").value = "";
+  renderEfforts();
+});
 $("live-query").addEventListener("input", renderList);
 $("live-status").addEventListener("change", renderList);
 for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", () => $(button.dataset.close).close());

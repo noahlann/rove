@@ -9,6 +9,8 @@ import 'package:rove/core/machines.dart';
 import 'package:rove/core/projection.dart';
 import 'package:rove/core/transport.dart';
 import 'package:rove/features/live/home.dart';
+import 'package:rove/features/live/connection.dart';
+import 'package:rove/design/theme.dart';
 import 'package:rove/native/platform_bridge.dart';
 
 const a = MachineProfile(
@@ -113,6 +115,102 @@ RoveController owner(MachineProfile p) =>
       ];
 
 void main() {
+  test('duplicate hostnames are distinct until renamed or disconnected', () {
+    final homes = MachineBook([a.withAlias('Studio'), b.withAlias('studio')]);
+    final fleet = MachineFleet(homes);
+    addTearDown(fleet.dispose);
+    final one = owner(a), two = owner(b);
+    fleet.attach(one);
+    expect(fleet.name(one), 'Studio');
+    fleet.attach(two);
+    expect(fleet.name(one), 'Studio · aaaaaa');
+    expect(fleet.name(two), 'studio · bbbbbb');
+    expect(homes.label(homes.primary!), fleet.name(one));
+  });
+
+  testWidgets(
+    'reconnect caches authenticated names in one write and preserves aliases',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var writes = 0;
+      String? saved;
+      messenger.setMockMethodCallHandler(platform, (call) async {
+        if (call.method == 'readDeviceCredential') return saved;
+        if (call.method == 'storeDeviceCredential') {
+          saved = call.arguments['value'];
+          writes++;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(platform, null));
+      final fleet = MachineFleet(
+        MachineBook([a, b.withAlias('')], b.id),
+        dial: (p) async =>
+            owner(p)
+              ..identity['machine_name'] = p.id == a.id ? 'Studio' : 'Notebook',
+      );
+      addTearDown(fleet.dispose);
+      final owners = await Future.wait(fleet.book.entries.map(fleet.ensure));
+      expect(fleet.name(owners.first), '办公室');
+      expect(fleet.name(owners.last), 'Notebook');
+      final restored = MachineBook.decode(saved);
+      expect(writes, 1);
+      expect(restored.primary!.name, 'Notebook');
+      expect(restored.byId(a.id)!.withAlias('').name, 'Studio');
+      expect(restored.byId(a.id)!.token, a.token);
+    },
+  );
+
+  testWidgets(
+    'saved machines use names and a single address line, rename offline',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(376, 810);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      const endpoint = 'https://very-long-workstation-address.example.com';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String saved = MachineBook([
+        a,
+        MachineProfile(b.id, endpoint, b.token, machineName: 'Notebook'),
+      ], a.id).encode();
+      messenger.setMockMethodCallHandler(platform, (call) async {
+        if (call.method == 'readDeviceCredential') return saved;
+        if (call.method == 'hasLaunchRequest') return false;
+        if (call.method == 'storeDeviceCredential')
+          saved = call.arguments['value'];
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(platform, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: RoveTheme.build(Brightness.light),
+          home: ConnectionPage(onToggleTheme: () {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('办公室'), findsOneWidget);
+      expect(find.text('Notebook'), findsOneWidget);
+      expect(tester.widget<Text>(find.text(endpoint)).maxLines, 1);
+      expect(find.text('默认'), findsOneWidget);
+      expect(find.text('连接全部电脑'), findsOneWidget);
+      await tester.tap(find.byTooltip('管理 Notebook'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('修改备注'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), '书房');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.text('书房'), findsOneWidget);
+      expect(MachineBook.decode(saved).byId(b.id)!.machineName, 'Notebook');
+      expect(MachineBook.decode(saved).primary!.id, a.id);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets(
     'large secure books survive a failed page write and shrink back to one slot',
     (tester) async {

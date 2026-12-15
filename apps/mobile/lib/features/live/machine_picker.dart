@@ -1,6 +1,172 @@
 import 'package:flutter/material.dart';
 import '../../core/controller.dart';
 import '../../core/machines.dart';
+import '../../design/widgets.dart';
+
+Future<String?> editMachineAlias(
+  BuildContext context,
+  MachineProfile profile,
+  MachineBook book,
+) {
+  var label = profile.alias;
+  final form = GlobalKey<FormState>();
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) {
+      void save() {
+        if (form.currentState!.validate()) Navigator.pop(ctx, label.trim());
+      }
+
+      return AlertDialog(
+        scrollable: true,
+        title: const Text('电脑备注'),
+        content: Form(
+          key: form,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectableText(
+                profile.endpoint,
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                initialValue: label,
+                autofocus: true,
+                maxLength: 24,
+                decoration: InputDecoration(
+                  hintText: profile.fallbackName,
+                  helperText: '留空恢复为「${profile.fallbackName}」',
+                  helperMaxLines: 2,
+                ),
+                onChanged: (value) => label = value,
+                onFieldSubmitted: (_) => save(),
+                validator: (value) {
+                  final name = value?.trim().toLowerCase() ?? '';
+                  return name.isNotEmpty &&
+                          book.entries.any(
+                            (p) =>
+                                p.id != profile.id &&
+                                p.name.toLowerCase() == name,
+                          )
+                      ? '已有同名电脑，请使用其他备注'
+                      : null;
+                },
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(onPressed: save, child: const Text('保存')),
+        ],
+      );
+    },
+  );
+}
+
+class MachineTile extends StatelessWidget {
+  const MachineTile({
+    super.key,
+    required this.profile,
+    required this.onTap,
+    required this.label,
+    this.active = false,
+    this.preferred = false,
+    this.status,
+    this.error,
+    this.trailing,
+  });
+  final MachineProfile profile;
+  final String label;
+  final VoidCallback? onTap;
+  final bool active, preferred;
+  final String? status, error;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Semantics(
+      selected: active,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 6, 14),
+          child: Row(
+            children: [
+              RoveIconTile(
+                active ? Icons.check_rounded : Icons.computer_rounded,
+                size: 40,
+                color: active || preferred
+                    ? colors.primary
+                    : colors.onSurfaceVariant,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
+                        if (preferred) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            '默认',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.primary,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      profile.endpoint,
+                      softWrap: false,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        letterSpacing: 0,
+                      ),
+                    ),
+                    if (status != null)
+                      Text(
+                        status!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: active ? colors.primary : null,
+                        ),
+                      ),
+                    if (error != null)
+                      Text(
+                        error!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.error,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (trailing != null) trailing!,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 enum MachineAction { all, add }
 
@@ -40,48 +206,9 @@ class _MachinePickerState extends State<MachinePicker> {
       var preferred = book.preferred;
       switch (action) {
         case 'name':
-          var label = profile.alias;
-          final result = await showDialog<String>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('电脑备注'),
-              content: TextFormField(
-                initialValue: label,
-                autofocus: true,
-                maxLength: 24,
-                decoration: InputDecoration(
-                  hintText: Uri.parse(profile.endpoint).authority,
-                ),
-                onChanged: (value) => label = value,
-                onFieldSubmitted: (value) => Navigator.pop(ctx, value),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(ctx, label),
-                  child: const Text('保存'),
-                ),
-              ],
-            ),
-          );
+          final result = await editMachineAlias(context, profile, book);
           if (result == null || !mounted) return;
-          if (result.trim().isNotEmpty &&
-              list.any(
-                (entry) =>
-                    entry != profile &&
-                    entry.name.toLowerCase() == result.trim().toLowerCase(),
-              )) {
-            throw StateError('已有同名电脑，请使用其他备注');
-          }
-          list[index] = MachineProfile(
-            profile.id,
-            profile.endpoint,
-            profile.token,
-            alias: result.trim(),
-          );
+          list[index] = profile.withAlias(result);
         case 'up':
           list.insert(index - 1, list.removeAt(index));
         case 'down':
@@ -140,8 +267,6 @@ class _MachinePickerState extends State<MachinePicker> {
     final busy = fleet.connecting(p);
     final index = fleet.book.entries.indexOf(p);
     final status = [
-      if (p.id == fleet.book.preferred && p.id.isNotEmpty) '默认',
-      if (p.id.length == 32) '#${p.id.substring(0, 6)}',
       if (busy) '连接中' else if (owner?.connected == true) '在线' else '离线',
       if (owner != null && owner.unreadCount > 0) '${owner.unreadCount} 未读',
       if (owner != null && !owner.control) '只读',
@@ -150,23 +275,18 @@ class _MachinePickerState extends State<MachinePicker> {
           !widget.targetOnly &&
           widget.status(owner).isNotEmpty)
         widget.status(owner),
-      if (fleet.errors[p.endpoint] != null) fleet.errors[p.endpoint]!,
     ];
-    return ListTile(
+    return MachineTile(
       key: ValueKey(p.endpoint),
-      selected: active,
-      leading: Icon(
-        active ? Icons.check_circle_rounded : Icons.desktop_windows_outlined,
-      ),
-      title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        status.join(' · '),
-        maxLines: 3,
-        overflow: TextOverflow.ellipsis,
-      ),
-      enabled:
-          !_writing && !busy && (!widget.targetOnly || owner?.control != false),
-      onTap: () => _pick(p, owner),
+      profile: p,
+      label: owner == null ? fleet.book.label(p) : fleet.name(owner),
+      active: active,
+      preferred: p.id.isNotEmpty && p.id == fleet.book.preferred,
+      status: status.join(' · '),
+      error: fleet.errors[p.endpoint],
+      onTap: _writing || busy || (widget.targetOnly && owner?.control == false)
+          ? null
+          : () => _pick(p, owner),
       trailing: !saved || widget.targetOnly
           ? null
           : PopupMenuButton<String>(
@@ -197,14 +317,14 @@ class _MachinePickerState extends State<MachinePicker> {
         ...fleet.book.entries,
         for (final owner in fleet.connected)
           if (fleet.book.byId(fleet.idOf(owner)) == null)
-            MachineProfile(fleet.idOf(owner), owner.transport.base.origin, ''),
+            MachineProfile.temporary(owner),
       ];
       final filter = _query.trim().toLowerCase();
       if (filter.isNotEmpty)
         rows.removeWhere(
-          (p) => !'${p.name} ${p.endpoint} #${p.id}'.toLowerCase().contains(
-            filter,
-          ),
+          (p) => !'${p.name} ${p.machineName} ${p.endpoint} #${p.id}'
+              .toLowerCase()
+              .contains(filter),
         );
       return SafeArea(
         top: false,
@@ -250,11 +370,11 @@ class _MachinePickerState extends State<MachinePicker> {
                     ),
                   ),
                 ),
-              if (_error != null)
+              if (_error != null || fleet.nameSaveError != null)
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: Text(
-                    _error!,
+                    _error ?? fleet.nameSaveError!,
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.error,
                     ),

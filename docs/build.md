@@ -18,6 +18,14 @@ ROVE_DAEMON="$PWD/target/release/rove-daemon" scripts/rove-desktop start --no-pu
 
 服务数据库与附件默认保存在 `.rove/emulator/`，目录名沿用模拟器入口。不要让两份服务同时使用同一目录。Windows 的 `scripts\Rove.cmd` 默认使用 WSL 的默认发行版，可在 Windows 环境变量中设置 `ROVE_WSL_DISTRO`。在 WSL 内安装 CLI 和工具链。若 Windows 不能访问 WSL 的 localhost，先检查 WSL 的回环转发。
 
+### 电脑名称
+
+电脑服务默认向已认证的客户端提供主机名。在 `.rove/desktop.env` 或启动环境中设置 `ROVE_MACHINE_NAME="书房工作站"`，重启服务后重新连接即可更新。旧配对不需要重新扫码。手机上「我的电脑」每行的菜单可修改本机备注，清空备注会恢复电脑提供的名称。配对时填写的「本机名称」供电脑端识别这部手机。
+
+### 推理与 Fast
+
+手机端在新建会话或「模型与推理」中选择推理强度。可选值使用所连 Codex 的原始名称，包括模型目录返回的 `persistant`。提供 Fast 服务档的模型会显示独立开关。共享会话的更改从下一回合生效，受管会话随下一条新消息提交。关闭 Fast 会清除该会话的服务档覆盖。可用模型和服务档取决于电脑端 CLI 和账号。
+
 ## HarmonyOS NEXT
 
 实测组合为 WSL 2、Windows DevEco Studio 26.0.1、HarmonyOS SDK 26 和 CPF-Flutter 3.35.7。先在 DevEco 完成 SDK、ohpm 和签名工具初始化。以下脚本在 WSL 调用 Windows 工具，默认 DevEco 目录是 `C:\Program Files\Huawei\DevEco Studio`。非标准安装需要分别配置 WSL 和 Windows 的 `DEVECO_ROOT`。

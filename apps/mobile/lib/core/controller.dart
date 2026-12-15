@@ -504,6 +504,7 @@ class RoveController extends ChangeNotifier {
             'goal',
             'collaboration_mode',
             'effort',
+            'service_tier',
             'token_usage',
           ]) {
             task![key] = patch[key];

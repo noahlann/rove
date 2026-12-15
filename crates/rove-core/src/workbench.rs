@@ -125,6 +125,8 @@ pub struct TaskView {
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
     pub token_usage: Option<TokenUsage>,
     #[serde(default)]
     pub goal: Option<ThreadGoal>,

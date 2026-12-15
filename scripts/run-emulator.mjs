@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { parseEnv } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -65,6 +65,7 @@ const pushSettings = existsSync(pushFile) ? parseEnv(readFileSync(pushFile, 'utf
 const account = process.env.ROVE_HUAWEI_SERVICE_ACCOUNT ?? pushSettings.ROVE_HUAWEI_SERVICE_ACCOUNT;
 const pushMode = emulator ? 'test' : (process.env.ROVE_PUSH_MODE ?? pushSettings.ROVE_PUSH_MODE ?? 'test');
 const env = { ...process.env, ROVE_PUSH_MODE:pushMode };
+env.ROVE_MACHINE_NAME ??= localConfig.ROVE_MACHINE_NAME || hostname();
 if(desktop) env.ROVE_WINDOWS_NOTIFY ??= '1';
 if(desktop) env.ROVE_CODEX_AUDIO ??= localConfig.ROVE_CODEX_AUDIO ?? '0';
 if (account && !process.argv.includes('--no-push')) {

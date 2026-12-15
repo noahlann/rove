@@ -12,6 +12,29 @@ pub(super) fn validate_model(model: &str) -> Result<(), CodexError> {
     Ok(())
 }
 
+pub(super) fn catalog_model(model: &Value) -> Value {
+    let fast = model["serviceTiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|tier| {
+            let id = tier["id"].as_str()?;
+            let named_fast = tier["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("fast"));
+            (matches!(id, "fast" | "priority") || named_fast).then_some(id)
+        })
+        .or_else(|| {
+            model["additionalSpeedTiers"].as_array()?.iter()
+                .filter_map(Value::as_str)
+                .find(|id| matches!(*id, "fast" | "priority"))
+        })
+        .filter(|id| !id.is_empty() && id.len() <= 64);
+    json!({
+        "id":model["model"], "name":model["displayName"], "default":model["isDefault"],
+        "efforts":model["supportedReasoningEfforts"], "default_effort":model["defaultReasoningEffort"],
+        "fast_tier":fast, "default_tier":model["defaultServiceTier"]
+    })
+}
+
 impl Actor {
     pub(super) async fn reset_history(&mut self, id: &str) -> Result<(), String> {
         self.deltas.retain(|(task, _), _| task != id);
@@ -92,7 +115,8 @@ impl Actor {
                 .await
             {
                 Ok(result) => {
-                    self.models=result["data"].as_array().into_iter().flatten().take(64).map(|model|json!({"id":model["model"],"name":model["displayName"],"default":model["isDefault"],"efforts":model["supportedReasoningEfforts"],"default_effort":model["defaultReasoningEffort"]})).collect();
+                    self.models = result["data"].as_array().into_iter().flatten().take(64)
+                        .map(catalog_model).collect();
                     self.models_at = Some(tokio::time::Instant::now());
                 }
                 Err(message) => {

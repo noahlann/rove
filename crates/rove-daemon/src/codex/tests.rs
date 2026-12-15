@@ -54,6 +54,7 @@ fn command(id: &str) -> WorkCommand {
         answers: None,
         model: None,
         effort: None,
+        fast: None,
         input: Vec::new(),
         collaboration_mode: None,
         goal: None,
@@ -73,6 +74,7 @@ async fn created(actor: &mut Actor) {
         panic!("new native request expected")
     };
     assert_eq!(message["method"], "thread/start");
+    assert!(message["params"].get("serviceTier").is_none());
     actor.pending.insert(id.clone(), *pending);
     actor
         .native_message(json!({"id":id,"result":{"thread":{"id":"native-1"},"model":"fixture"}}))
@@ -350,6 +352,70 @@ async fn async_questions_restore_partial_answers_and_steer_only_the_active_turn(
     assert!(actor.tasks[id].requests.is_empty());
     input.command_id="late".into();
     assert!(actor.begin(Some(id.into()),Some(request.id),"decision",&input).await.is_err());
+}
+
+#[tokio::test]
+async fn astra_uses_advertised_effort_and_fast_tier_with_explicit_clear() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut actor = actor(directory.path().join("astra.db")).await;
+    let model = "gpt6.3-astra";
+    let catalog = management::catalog_model(&json!({
+        "model":model, "isDefault":true,
+        "supportedReasoningEfforts":[{"reasoningEffort":"persistant"},{"reasoningEffort":"extended"}],
+        "serviceTiers":[{"id":"priority","name":"Fast"}]
+    }));
+    assert_eq!(catalog["efforts"][0]["reasoningEffort"], "persistant");
+    assert_eq!(catalog["fast_tier"], "priority");
+    assert_eq!(management::catalog_model(&json!({"additionalSpeedTiers":["fast"]}))["fast_tier"],"fast");
+    let mut create = command("astra-new");
+    create.model = Some(model.into());
+    create.effort = Some("persistant".into());
+    create.fast = Some(true);
+    assert!(actor.begin(None,None,"create",&create).await.is_err());
+    actor.models.push(catalog);
+    let Begin::Request { id, message, pending } = actor.begin(None,None,"create",&create).await.unwrap()
+        else { panic!("expected thread/start") };
+    assert_eq!(message["params"]["config"]["model_reasoning_effort"], "persistant");
+    assert_eq!(message["params"]["serviceTier"], "priority");
+    actor.pending.insert(id.clone(), *pending);
+    actor.native_message(json!({"id":id,"result":{"thread":{"id":"native-1"},"model":model,
+        "reasoningEffort":"persistant","serviceTier":"priority"}})).await.unwrap();
+    assert_eq!(actor.tasks["native-1"].service_tier.as_deref(), Some("priority"));
+    actor.shared = true;
+    let task = Some("native-1".to_owned());
+    let mut change = command("astra-off");
+    change.fast = Some(false);
+    let Begin::Request { id, message, pending } = actor.begin(task.clone(), None, "settings", &change).await.unwrap()
+        else { panic!("expected settings") };
+    assert_eq!(message["params"].get("serviceTier"),Some(&Value::Null));
+    actor.pending.insert(id.clone(), *pending);
+    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    assert!(actor.tasks["native-1"].service_tier.is_none());
+    change.command_id = "astra-on".into();
+    change.fast = Some(true);
+    change.effort = Some("persistant".into());
+    let Begin::Request { id, message, pending } = actor.begin(task.clone(),None,"settings",&change).await.unwrap()
+        else { panic!("expected settings") };
+    assert_eq!(message["params"]["effort"], "persistant");
+    assert_eq!(message["params"]["serviceTier"], "priority");
+    actor.pending.insert(id.clone(), *pending);
+    actor.native_message(json!({"method":"thread/settings/updated","params":{"threadId":"native-1",
+        "threadSettings":{"model":model,"effort":"extended","serviceTier":null}}})).await.unwrap();
+    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    assert_eq!(actor.tasks["native-1"].effort.as_deref(), Some("extended"));
+    assert!(actor.tasks["native-1"].service_tier.is_none());
+    change.command_id = "astra-turn".into();
+    let Begin::Request { message, .. } = actor.begin(task.clone(),None,"message",&change).await.unwrap()
+        else { panic!("expected turn") };
+    assert_eq!(message["params"]["effort"],"persistant");
+    assert_eq!(message["params"]["serviceTier"],"priority");
+    let mut steer = command("invalid-steer");
+    steer.fast = Some(false);
+    steer.turn_id = Some("turn".into());
+    let active = actor.tasks.get_mut("native-1").unwrap();
+    active.turn_id = steer.turn_id.clone();
+    active.status = "running".into();
+    assert!(actor.begin(task,None,"message",&steer).await.is_err());
 }
 
 #[tokio::test]

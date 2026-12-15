@@ -12,6 +12,7 @@ import 'rich_content.dart';
 import 'home.dart';
 import 'files_page.dart';
 import 'choices.dart';
+import 'reasoning.dart';
 import 'session_usage.dart';
 import 'request_sheet.dart';
 import 'transcript.dart';
@@ -193,6 +194,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   final _parts = <Json>[];
   final _texts = <String, TextEditingController>{};
   String? _error, _mode, _model, _effort;
+  bool? _fast;
   bool _newOutput = false;
   String? _lastItem;
   bool _uploading = false, _cancelUpload = false;
@@ -265,6 +267,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       }
       _texts.clear();
       _mode = _model = _effort = null;
+      _fast = null;
       _draftTask = c.selected;
       final draft = c.drafts[_draftTask] ?? [];
       _parts
@@ -408,6 +411,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
             if (_mode != null) 'collaboration_mode': _mode,
             if (_model != null) 'model': _model,
             if (_effort != null) 'effort': _effort,
+            if (_fast != null) 'fast': _fast,
           },
         },
       );
@@ -940,16 +944,31 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         if (patch.containsKey('model')) {
           _model = patch['model'];
           _effort = null;
+          _fast = null;
         }
         if (patch.containsKey('effort')) _effort = patch['effort'];
+        if (patch.containsKey('fast')) _fast = patch['fast'];
         if (patch.containsKey('collaboration_mode'))
           _mode = patch['collaboration_mode'];
       });
     }
   }
 
+  String _modelLabel(Json task) {
+    final model = field(task, 'model');
+    final tier = task['service_tier'];
+    return [
+      model.isEmpty ? '默认模型' : model,
+      if (field(task, 'effort').isNotEmpty) field(task, 'effort'),
+      if (tier != null &&
+          fastEnabled(catalogModel(objects(c.catalog['models']), model), tier))
+        'Fast',
+    ].join(' · ');
+  }
+
   Future<void> _modelSettings(Json task) async {
     String? model, effort;
+    bool? fast;
     final patch = await showModalBottomSheet<Json>(
       context: context,
       isScrollControlled: true,
@@ -963,12 +982,21 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
             final current = c.task ?? task;
             final models = objects(c.catalog['models']);
             final actual = model ?? _model ?? field(current, 'model');
-            final selected = models.where((m) => m['id'] == actual).firstOrNull;
-            final efforts = objects(selected?['efforts']);
+            final selected = catalogModel(models, actual);
+            final changed = actual != field(current, 'model');
             final strength =
                 effort ??
-                (model == null ? (_effort ?? current['effort']) : null) ??
-                selected?['default_effort'];
+                (model == null ? _effort : null) ??
+                (!changed ? current['effort'] as String? : null);
+            final enabled =
+                fast ??
+                (model == null ? _fast : null) ??
+                fastEnabled(
+                  selected,
+                  changed
+                      ? (selected?['default_tier'])
+                      : current['service_tier'],
+                );
             return SafeArea(
               top: false,
               child: SingleChildScrollView(
@@ -996,10 +1024,11 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                                 field(m, 'name', field(m, 'id')),
                               ),
                           ], selected: actual);
-                          if (ctx.mounted && value != null)
+                          if (ctx.mounted && value != null && value != actual)
                             update(() {
                               model = value;
                               effort = null;
+                              fast = null;
                             });
                         },
                       )
@@ -1011,28 +1040,13 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                         ),
                       Text(field(c.catalog, 'error', '暂无可选模型')),
                     ],
-                    if (efforts.isNotEmpty)
-                      ChoiceRow(
-                        Icons.tune_rounded,
-                        '推理强度',
-                        strength?.toString() ?? '默认',
-                        () async {
-                          final value = await pickOption(ctx, '推理强度', [
-                            for (final e in efforts)
-                              option(
-                                field(e, 'reasoningEffort'),
-                                field(e, 'reasoningEffort'),
-                              ),
-                          ], selected: strength?.toString());
-                          if (ctx.mounted && value != null)
-                            update(() => effort = value);
-                        },
-                      )
-                    else if (strength != null)
-                      ListTile(
-                        title: const Text('推理强度'),
-                        subtitle: Text(strength.toString()),
-                      ),
+                    ReasoningControls(
+                      model: selected,
+                      effort: strength,
+                      fast: enabled,
+                      onEffort: (value) => update(() => effort = value),
+                      onFast: (value) => update(() => fast = value),
+                    ),
                     const SizedBox(height: 12),
                     FilledButton(
                       onPressed: !c.connected || c.sending
@@ -1040,6 +1054,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                           : () => Navigator.pop(sheet, <String, dynamic>{
                               if (model != null) 'model': model,
                               if (effort != null) 'effort': effort,
+                              if (fast != null) 'fast': fast,
                             }),
                       child: const Text('完成'),
                     ),
@@ -1570,7 +1585,10 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                             ),
                           ],
                         ),
-                      if (_mode != null || _model != null || _effort != null)
+                      if (_mode != null ||
+                          _model != null ||
+                          _effort != null ||
+                          _fast != null)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
                           child: Text(
@@ -1579,6 +1597,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               if (_mode != null) _mode == 'plan' ? '规划' : '执行',
                               if (_model != null) _model!,
                               if (_effort != null) _effort!,
+                              if (_fast != null) _fast! ? 'Fast 开启' : 'Fast 关闭',
                             ].join(' · '),
                             style: Theme.of(context).textTheme.bodySmall,
                             maxLines: 2,
@@ -1720,13 +1739,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                           child: InkWell(
                             onTap: () => _modelSettings(task),
                             child: Text(
-                              [
-                                field(task, 'model').isEmpty
-                                    ? '默认模型'
-                                    : field(task, 'model'),
-                                if (field(task, 'effort').isNotEmpty)
-                                  field(task, 'effort'),
-                              ].join(' · '),
+                              _modelLabel(task),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context).textTheme.bodySmall,
@@ -1837,16 +1850,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                                           const SizedBox(width: 4),
                                           Flexible(
                                             child: Text(
-                                              [
-                                                field(task, 'model').isEmpty
-                                                    ? '默认模型'
-                                                    : field(task, 'model'),
-                                                if (field(
-                                                  task,
-                                                  'effort',
-                                                ).isNotEmpty)
-                                                  field(task, 'effort'),
-                                              ].join(' · '),
+                                              _modelLabel(task),
                                               maxLines: 2,
                                               overflow: TextOverflow.ellipsis,
                                               style: Theme.of(context)

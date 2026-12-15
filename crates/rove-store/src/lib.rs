@@ -599,6 +599,7 @@ mod tests {
             history_cursor: None,
             collaboration_mode: None,
             effort: None,
+            service_tier: None,
             token_usage: None,
             goal: None,
         };

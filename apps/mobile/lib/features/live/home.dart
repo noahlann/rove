@@ -281,7 +281,7 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
   Iterable<RoveController> get _scope => _all ? _owners : [c];
   bool get _multiple => (fleet?.size ?? 1) > 1;
   String _name(RoveController owner) =>
-      fleet?.name(owner) ?? owner.transport.base.authority;
+      fleet?.name(owner) ?? MachineProfile.temporary(owner).name;
   String get _scopeKey => !_multiple
       ? ''
       : _all
@@ -2126,41 +2126,58 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
       children: [
         Card(
           child: Padding(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    const RoveIconTile(Icons.computer_rounded, size: 56),
-                    const SizedBox(width: 16),
+                    const RoveIconTile(Icons.computer_rounded),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            fleet == null ? '已连接的电脑' : _name(c),
+                            _name(c),
                             style: Theme.of(context).textTheme.titleMedium,
                           ),
-                          const SizedBox(height: 6),
-                          RoveStatus(
-                            c.connected ? '连接正常' : '连接中断',
-                            active: c.connected,
+                          const SizedBox(height: 3),
+                          Tooltip(
+                            message: c.transport.base.origin,
+                            child: Text(
+                              c.transport.base.origin,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
                           ),
                         ],
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 24),
-                Text(
-                  c.transport.base.toString(),
-                  style: Theme.of(context).textTheme.bodyMedium,
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Codex ${c.workbench['version']} · ${c.control ? '此设备可操作' : '此设备仅查看'}',
-                  style: Theme.of(context).textTheme.bodySmall,
+                const SizedBox(height: 16),
+                const Divider(),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    RoveStatus(
+                      c.connected ? '连接正常' : '连接中断',
+                      active: c.connected,
+                    ),
+                    Text(
+                      [
+                        if (field(c.workbench, 'version').isNotEmpty)
+                          'Codex ${c.workbench['version']}',
+                        c.control ? '此设备可操作' : '此设备仅查看',
+                      ].join(' · '),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ),
               ],
             ),

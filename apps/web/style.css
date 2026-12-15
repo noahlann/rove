@@ -43,6 +43,7 @@ dialog.terminal-dialog { width:min(1300px,97vw); max-width:97vw; }
 @media(max-width:800px) { .terminal-layout { grid-template-columns:minmax(0,1fr); } .terminal-layout aside { max-height:25vh; } }
 .model-options { display:grid; grid-template-columns:58px minmax(0,1fr); align-items:center; gap:6px; margin-top:10px; font-size:11px; color:var(--secondary); }
 .model-options select { min-width:0; min-height:32px; padding:4px 6px; font-size:11px; }
+.model-options #fast { justify-self:start; width:18px; height:18px; margin:4px 0; }
 #live-filters { display:grid; grid-template-columns:minmax(0,1fr) 92px; gap:5px; margin:4px 0 8px; }
 #live-filters input,#live-filters select { min-width:0; min-height:34px; padding:5px 7px; font-size:11px; }
 .field-label { display:flex; align-items:center; gap:8px; margin-bottom:8px; font-size:13px; color:var(--secondary); }

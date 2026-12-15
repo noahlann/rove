@@ -29,7 +29,12 @@
         <div class="field-label"><label for="workspace">工作区</label><details class="help"><summary aria-label="工作区说明">?</summary><p>Codex 会在这个目录中读写文件和运行工具。每个新任务使用独立的 Codex 会话。</p></details></div>
         <select id="workspace" aria-describedby="workspace-path"></select>
         <p id="workspace-path" class="workspace-path"></p>
-        <div class="model-options"><label for="model">模型</label><select id="model"><option value="">沿用原生设置</option></select><label for="effort">思考强度</label><select id="effort"><option value="">沿用原生设置</option></select></div>
+        <div class="model-options">
+          <label for="model">模型</label><select id="model"><option value="">沿用原生设置</option></select>
+          <label for="effort">思考强度</label><select id="effort"><option value="">沿用原生设置</option></select>
+          <label for="fast" id="fast-label" hidden>Fast</label>
+          <input id="fast" type="checkbox" role="switch" hidden>
+        </div>
       </div>
       <div class="list-heading"><h2>电脑上的会话</h2><button id="refresh-tasks" class="text-button" type="button">刷新</button></div>
       <div class="session-tabs" role="group" aria-label="会话范围"><button id="live-tasks" type="button" aria-pressed="true">当前</button><button id="past-tasks" type="button" aria-pressed="false">历史</button><button id="archived-tasks" type="button" aria-pressed="false">已归档</button></div>

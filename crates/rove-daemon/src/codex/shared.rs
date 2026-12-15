@@ -274,6 +274,7 @@ impl Actor {
                     history_cursor: None,
                     collaboration_mode: None,
                     effort: None,
+                    service_tier: None,
                     token_usage: None,
                     goal: None,
                 },
@@ -372,6 +373,7 @@ impl Actor {
         if let Some(task) = self.tasks.get_mut(id) {
             task.model = result["model"].as_str().unwrap_or("").into();
             task.effort = result["reasoningEffort"].as_str().map(str::to_owned);
+            task.service_tier = result["serviceTier"].as_str().map(str::to_owned);
             task.collaboration_mode = result["collaborationMode"]["mode"]
                 .as_str()
                 .map(str::to_owned);

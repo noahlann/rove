@@ -375,10 +375,14 @@ impl Actor {
                 for pending in self.pending.values_mut().filter(|p| p.task_id.as_ref()==Some(&id)) {
                     pending.model = None;
                     pending.effort = None;
+                    pending.service_tier = None;
                     pending.collaboration_mode = None;
                 }
                 if let Some(task) = self.tasks.get_mut(&id) {
                     let settings=&params["threadSettings"];
+                    if let Some(tier) = settings.get("serviceTier") {
+                        task.service_tier = tier.as_str().map(str::to_owned);
+                    }
                     if let Some(mode)=settings["collaborationMode"]["mode"].as_str(){
                         task.collaboration_mode=Some(mode.to_owned());
                     }
@@ -716,6 +720,7 @@ impl Actor {
                 history_cursor: None,
                 collaboration_mode: result["collaborationMode"]["mode"].as_str().map(str::to_owned),
                 effort: result["reasoningEffort"].as_str().map(str::to_owned),
+                service_tier: result["serviceTier"].as_str().map(str::to_owned),
                 token_usage: None,
                 goal: None,
             };
@@ -732,6 +737,8 @@ impl Actor {
             if let Some(task) = self.tasks.get_mut(&id) {
                 task.history_generation = format!("fork-{}", receipt.command_id);
                 task.model = message["result"]["model"].as_str().unwrap_or("").into();
+                task.effort = message["result"]["reasoningEffort"].as_str().map(str::to_owned);
+                task.service_tier = message["result"]["serviceTier"].as_str().map(str::to_owned);
                 task.origin = "rove".into();
             }
             self.subscriptions.insert(id.clone());
@@ -796,6 +803,7 @@ impl Actor {
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.model = message["result"]["model"].as_str().unwrap_or("").into();
                     task.effort = message["result"]["reasoningEffort"].as_str().map(str::to_owned);
+                    task.service_tier = message["result"]["serviceTier"].as_str().map(str::to_owned);
                     task.collaboration_mode = message["result"]["collaborationMode"]["mode"].as_str().map(str::to_owned);
                     task.origin = "existing".into();
                     task.runtime_epoch = format!("{}/{}", self.epoch, receipt.command_id);
@@ -816,6 +824,9 @@ impl Actor {
                     }
                     if let Some(effort)=&pending.effort{
                         task.effort=Some(effort.clone());
+                    }
+                    if let Some(tier) = &pending.service_tier {
+                        task.service_tier = tier.clone();
                     }
                     if pending.kind == "message" && task.status == "starting" {
                         task.turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
@@ -993,6 +1004,7 @@ mod tests {
             answers: Some(json!({"choice":{"answers":["A"]}})),
             model: None,
             effort: None,
+            fast: None,
             input: Vec::new(),
             collaboration_mode: None,
             goal: None,

@@ -2085,6 +2085,117 @@ void main() {
     },
   );
 
+  const astra = {
+    'id': 'gpt6.3-astra',
+    'default': true,
+    'fast_tier': 'priority',
+    'default_effort': 'high',
+    'efforts': [
+      {'reasoningEffort': 'high'},
+      {'reasoningEffort': 'persistant'},
+    ],
+  };
+  testWidgets('Astra exposes native effort and Fast at creation', (
+    tester,
+  ) async {
+    final c = controller(_Terminals())
+      ..workbench = {
+        'workspaces': [
+          {'id': 'project', 'name': 'Repo', 'path': '/project'},
+        ],
+      }
+      ..catalog = {
+        'models': [
+          astra,
+          {'id': 'basic'},
+        ],
+      };
+    addTearDown(c.dispose);
+    Json? choice;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () async {
+                choice = await showModalBottomSheet<Json>(
+                  context: ctx,
+                  isScrollControlled: true,
+                  builder: (_) => NewSessionSheet(controller: c),
+                );
+              },
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    for (final label in [
+      'open',
+      '模型',
+      'gpt6.3-astra',
+      '推理强度',
+      'persistant',
+      'Fast',
+      '创建会话',
+    ]) {
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+    expect(choice, {
+      'workspace_id': 'project',
+      'model': 'gpt6.3-astra',
+      'effort': 'persistant',
+      'fast': true,
+    });
+    for (final label in ['open', 'Fast', '模型', 'basic']) {
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('Fast'), findsNothing);
+    await tester.tap(find.text('创建会话'));
+    await tester.pumpAndSettle();
+    expect(choice, {'workspace_id': 'project', 'model': 'basic'});
+  });
+
+  testWidgets('Astra can disable Fast without changing the shared model', (
+    tester,
+  ) async {
+    final transport = _Transport()
+      ..completion.complete({'status': 'native_accepted'});
+    final c = controller(transport)
+      ..catalog = {
+        'models': [astra],
+      }
+      ..workbench = {
+        'capabilities': {'thread_settings': true},
+      };
+    c.task!.addAll({
+      'model': 'gpt6.3-astra',
+      'service_tier': 'priority',
+      'effort': 'high',
+    });
+    await tester.pumpWidget(MaterialApp(home: TaskPage(controller: c)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('high · Fast'), findsOneWidget);
+    await tester.tap(find.byTooltip('模型与推理设置'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isTrue,
+    );
+    for (final label in ['Fast', '推理强度', 'persistant', '完成']) {
+      await tester.tap(find.text(label).last);
+      await tester.pumpAndSettle();
+    }
+    expect(transport.lastCommand, endsWith('/manage/settings'));
+    expect(transport.submitted.single['fast'], false);
+    expect(transport.submitted.single['effort'], 'persistant');
+    expect(transport.submitted.single.containsKey('model'), isFalse);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+
   testWidgets('Plan and model settings reach the next message', (tester) async {
     final transport = _Transport()
       ..completion.complete({'status': 'native_accepted'});
@@ -2097,6 +2208,7 @@ void main() {
         {
           'id': 'alternate',
           'name': 'Alternate model',
+          'fast_tier': 'fast',
           'efforts': [
             {'reasoningEffort': 'high'},
           ],
@@ -2123,6 +2235,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('high').last);
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Fast'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'make a plan');
@@ -2132,6 +2246,7 @@ void main() {
     expect(transport.submitted.single['collaboration_mode'], 'plan');
     expect(transport.submitted.single['model'], 'alternate');
     expect(transport.submitted.single['effort'], 'high');
+    expect(transport.submitted.single['fast'], true);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     c.dispose();

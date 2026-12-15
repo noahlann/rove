@@ -229,8 +229,9 @@ impl WorkbenchClient {
                     .map_err(|error| ClientError::Invalid(error.to_string()))?;
                 task.collaboration_mode = event["collaboration_mode"].as_str().map(str::to_owned);
                 task.effort = event["effort"].as_str().map(str::to_owned);
+                task.service_tier = event["service_tier"].as_str().map(str::to_owned);
                 task.token_usage = serde_json::from_value(event["token_usage"].clone()).ok();
-                json!({"type":"state","task":task.summary(),"requests":task.requests,"turn_id":task.turn_id,"error":task.error,"goal":task.goal,"collaboration_mode":task.collaboration_mode,"effort":task.effort,"token_usage":task.token_usage})
+                json!({"type":"state","task":task.summary(),"requests":task.requests,"turn_id":task.turn_id,"error":task.error,"goal":task.goal,"collaboration_mode":task.collaboration_mode,"effort":task.effort,"service_tier":task.service_tier,"token_usage":task.token_usage})
             }
             _ => return Err(ClientError::Invalid("unknown update".into())),
         };
@@ -280,6 +281,23 @@ mod tests {
             Err(ClientError::Resync)
         ));
     }
+    #[test]
+    fn service_tier_and_catalog_effort_survive_snapshot_and_updates() {
+        let mut client = WorkbenchClient::default();
+        feed(&mut client, json!({"type":"select","task_id":"thread"})).unwrap();
+        let mut frame = snapshot();
+        frame["task"]["service_tier"] = json!("priority");
+        let initial = feed(&mut client, frame).unwrap();
+        assert_eq!(initial["task"]["service_tier"], "priority");
+        let frame = json!({"type":"update","task_id":"thread","cursor":"9007199254740994",
+            "event":{"type":"state","task":{"id":"thread","runtime_epoch":"epoch","history_generation":"g"},
+                "requests":[],"effort":"persistant","service_tier":null}});
+        let update = feed(&mut client, frame).unwrap();
+        assert_eq!(update["patch"]["effort"], "persistant");
+        assert_eq!(update["patch"].get("service_tier"), Some(&Value::Null));
+        assert!(client.task.unwrap().service_tier.is_none());
+    }
+
     #[test]
     fn duplicate_frames_do_not_duplicate_items_and_output_is_incremental() {
         let mut client = WorkbenchClient::default();

@@ -7,14 +7,54 @@ import 'projection.dart';
 import 'transport.dart';
 
 class MachineProfile {
-  const MachineProfile(this.id, this.endpoint, this.token, {this.alias = ''});
-  final String id, endpoint, token, alias;
-  String get name => alias.isEmpty ? Uri.parse(endpoint).authority : alias;
+  const MachineProfile(
+    this.id,
+    this.endpoint,
+    this.token, {
+    this.alias = '',
+    this.machineName = '',
+  });
+  final String id, endpoint, token, alias, machineName;
+  String get fallbackName => machineName.isNotEmpty
+      ? machineName
+      : id.length >= 6
+      ? '电脑 · ${id.substring(0, 6)}'
+      : '我的电脑';
+  String get name => alias.isEmpty ? fallbackName : alias;
+  String get distinctName =>
+      id.length < 6 ? name : '$name · ${id.substring(0, 6)}';
+  MachineProfile withAlias(String value) => MachineProfile(
+    id,
+    endpoint,
+    token,
+    alias: value,
+    machineName: machineName,
+  );
+  MachineProfile authenticated(Json identity) {
+    final label = field(identity, 'machine_name').trim();
+    final actual = field(identity, 'machine_id');
+    if (actual == id && (label.isEmpty || label == machineName)) return this;
+    return MachineProfile(
+      actual,
+      endpoint,
+      token,
+      alias: alias,
+      machineName: label.isEmpty ? machineName : label,
+    );
+  }
+
+  static MachineProfile temporary(RoveController owner) => MachineProfile(
+    '',
+    owner.transport.base.origin,
+    '',
+  ).authenticated(owner.identity);
+
   Json encode() => {
     'machine_id': id,
     'endpoint': endpoint,
     'token': token,
     'alias': alias,
+    if (machineName.isNotEmpty) 'machine_name': machineName,
   };
 }
 
@@ -25,6 +65,23 @@ class MachineBook {
   final List<MachineProfile> entries;
   late final _ids = {for (final e in entries) e.id: e};
   late final _endpoints = {for (final e in entries) e.endpoint: e};
+  late final _labels = labels(entries);
+  String label(MachineProfile profile) => _labels[profile.id] ?? profile.name;
+
+  static Map<String, String> labels(Iterable<MachineProfile> profiles) {
+    final seen = <String>{}, duplicates = <String>{};
+    for (final p in profiles) {
+      final key = p.name.toLowerCase();
+      if (!seen.add(key)) duplicates.add(key);
+    }
+    return {
+      for (final p in profiles)
+        p.id: duplicates.contains(p.name.toLowerCase())
+            ? p.distinctName
+            : p.name,
+    };
+  }
+
   final String preferred;
   MachineProfile? get primary =>
       (preferred.isEmpty ? null : byId(preferred)) ?? entries.firstOrNull;
@@ -54,7 +111,8 @@ class MachineBook {
           id,
           endpoint,
           field(m, 'token'),
-          alias: field(m, 'alias'),
+          alias: field(m, 'alias').trim(),
+          machineName: field(m, 'machine_name').trim(),
         ),
       );
     }
@@ -155,8 +213,16 @@ class MachineFleet extends ChangeNotifier {
   Iterable<RoveController> get connected => _controllers.values;
   RoveController? find(String id) => _controllers[id];
   String idOf(RoveController owner) => field(owner.identity, 'machine_id');
-  String name(RoveController owner) =>
-      book.byId(idOf(owner))?.name ?? owner.transport.base.authority;
+  Map<String, String>? _labels;
+  String name(RoveController owner) {
+    _labels ??= MachineBook.labels([
+      for (final c in connected)
+        book.byId(idOf(c))?.authenticated(c.identity) ??
+            MachineProfile.temporary(c),
+    ]);
+    return _labels![idOf(owner)] ?? MachineProfile.temporary(owner).name;
+  }
+
   bool connecting(MachineProfile profile) =>
       _opening.containsKey(profile.endpoint);
 
@@ -168,6 +234,7 @@ class MachineFleet extends ChangeNotifier {
     if (old == owner) return;
     if (old != null) throw StateError('这台电脑已连接，请直接切换');
     _controllers[id] = owner;
+    _labels = null;
     owner.addListener(_changed);
     if (_paused) unawaited(owner.pause());
     onJoined?.call(owner);
@@ -209,15 +276,19 @@ class MachineFleet extends ChangeNotifier {
         throw StateError('电脑身份与原配对不符');
       }
       if (profile.id.isEmpty) {
-        final updated = book.withProfile(
-          MachineProfile(idOf(owner), key, profile.token, alias: profile.alias),
-        );
+        final updated = book.withProfile(profile.authenticated(owner.identity));
         await replaceBook(updated);
       }
       if (_disposed) throw StateError('连接已关闭');
       errors.remove(key);
       _attempts.remove(key);
       attach(owner);
+      final name = field(owner.identity, 'machine_name').trim();
+      if (profile.id.isNotEmpty &&
+          name.isNotEmpty &&
+          profile.machineName != name) {
+        _namesChanged = true;
+      }
       return owner;
     } catch (error) {
       owner?.dispose();
@@ -242,6 +313,7 @@ class MachineFleet extends ChangeNotifier {
       _opening.remove(key);
       _changed();
       _pump();
+      await _saveNames();
     }
   }
 
@@ -286,15 +358,40 @@ class MachineFleet extends ChangeNotifier {
     return result.future;
   }
 
+  bool _namesChanged = false;
+  String? nameSaveError;
+
+  // Save one updated book per connection sweep, never one write per machine.
+  Future<void> _saveNames() async {
+    if (!_namesChanged || _disposed || _writing || _opening.isNotEmpty) return;
+    _namesChanged = false;
+    final next = MachineBook([
+      for (final p in book.entries)
+        if (find(p.id) case final owner?)
+          p.authenticated(owner.identity)
+        else
+          p,
+    ], book.preferred);
+    try {
+      nameSaveError = null;
+      await replaceBook(next);
+    } catch (e) {
+      nameSaveError = '电脑名称未能保存：$e';
+      _changed();
+    }
+  }
+
   Future<void> replaceBook(MachineBook next) async {
     if (_disposed || _writing) throw StateError('电脑列表正在更新，请稍后重试');
     _writing = true;
     try {
       await next.save();
       book = next;
+      _labels = null;
       _changed();
     } finally {
       _writing = false;
+      if (_namesChanged) unawaited(_saveNames());
     }
   }
 
@@ -311,6 +408,7 @@ class MachineFleet extends ChangeNotifier {
     _waiting.remove(profile.endpoint);
     errors.remove(profile.endpoint);
     _controllers.remove(profile.id)?.dispose();
+    _labels = null;
     _changed();
   }
 

@@ -9,6 +9,7 @@ import '../../core/transport.dart';
 import '../../native/platform_bridge.dart';
 import '../../design/widgets.dart';
 import 'home.dart';
+import 'machine_picker.dart';
 
 class ConnectionPage extends StatefulWidget {
   const ConnectionPage({super.key, required this.onToggleTheme, this.addTo});
@@ -24,12 +25,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
       ),
       _token = TextEditingController(),
       _name = TextEditingController(text: '我的客户端');
-  bool _manual = kIsWeb;
+  bool _manual = kIsWeb, _saving = false;
   bool _connecting = false,
       _inviting = false,
       _ticket = false,
       _remember = false;
-  bool get _busy => _connecting || _inviting;
+  bool get _busy => _connecting || _inviting || _saving;
   String? _savedEndpoint;
   MachineBook _book = MachineBook();
   Object? _launch;
@@ -87,7 +88,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 const SizedBox(height: 16),
                 TextField(
                   controller: _name,
-                  decoration: const InputDecoration(labelText: '设备名称'),
+                  decoration: const InputDecoration(labelText: '本机名称（显示在电脑上）'),
                 ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
@@ -114,7 +115,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
       );
       if (!mounted || accepted != true) return;
       if (invite.expired) throw const FormatException('邀请已过期，请在电脑上重新生成。');
-      if (_name.text.trim().isEmpty) throw const FormatException('请填写设备名称后重试。');
+      if (_name.text.trim().isEmpty) throw const FormatException('请填写本机名称后重试。');
       _remember = remember;
       confirmed = invite;
     } on FormatException catch (e) {
@@ -202,12 +203,32 @@ class _ConnectionPageState extends State<ConnectionPage> {
     if (mounted && !_busy && _error == null) await _invite(emulator: true);
   }
 
-  Future<void> _forget() async {
+  Future<void> _rename(MachineProfile profile) async {
+    final book = _book;
+    final alias = await editMachineAlias(context, profile, book);
+    if (!mounted || alias == null || _busy || book != _book) return;
+    final next = book.withProfile(profile.withAlias(alias));
+    try {
+      setState(() => _saving = true);
+      await next.save();
+      if (mounted)
+        setState(() {
+          _book = next;
+          _error = null;
+        });
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _forget(MachineProfile profile) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清除本机保存的连接？'),
-        content: Text('$_savedEndpoint\n电脑上的设备授权将保留。'),
+        content: Text('${profile.name}\n${profile.endpoint}\n电脑上的设备授权将保留。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -220,9 +241,14 @@ class _ConnectionPageState extends State<ConnectionPage> {
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted ||
+        confirmed != true ||
+        _busy ||
+        !_book.entries.contains(profile))
+      return;
     try {
-      final next = _book.without(_savedEndpoint!);
+      setState(() => _saving = true);
+      final next = _book.without(profile.endpoint);
       await next.save();
       _book = next;
       if (mounted)
@@ -236,6 +262,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
         });
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -391,13 +419,15 @@ class _ConnectionPageState extends State<ConnectionPage> {
       if (fleet?.find(machineId) != null) throw StateError('这台电脑已经连接');
       if (_remember) {
         final current = fleet?.book ?? _book;
+        final previous = current.byId(machineId) ?? prior;
         final next = current.withProfile(
           MachineProfile(
             machineId,
             endpoint,
             token,
-            alias: current.byId(machineId)?.alias ?? '',
-          ),
+            alias: previous?.alias ?? '',
+            machineName: previous?.machineName ?? '',
+          ).authenticated(controller.identity),
         );
         if (fleet != null) {
           await fleet.replaceBook(next);
@@ -459,6 +489,19 @@ class _ConnectionPageState extends State<ConnectionPage> {
     super.dispose();
   }
 
+  void _toggleManual() {
+    setState(() {
+      _manual = !_manual && _paired == null;
+      _paired = null;
+      _ticket = false;
+      _token.clear();
+      _error = null;
+      _endpoint.text =
+          _savedEndpoint ?? const String.fromEnvironment('ROVE_ENDPOINT');
+      _remember = widget.addTo != null || _savedEndpoint != null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context), scheme = theme.colorScheme;
@@ -466,7 +509,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
     final fields = _manual || _paired != null;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Rove'),
+        title: Row(
+          children: [
+            if (saved) ...[const RoveMark(size: 30), const SizedBox(width: 6)],
+            const Text('Rove'),
+          ],
+        ),
         actions: [
           IconButton(
             tooltip: '切换主题',
@@ -477,57 +525,81 @@ class _ConnectionPageState extends State<ConnectionPage> {
         ],
       ),
       body: SafeArea(
-        child: Center(
+        child: Align(
+          alignment: saved ? const Alignment(0, -0.28) : Alignment.center,
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(24, 16, 24, 42),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 430),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (!fields) ...[
+                  if (!fields && !saved) ...[
                     const Center(child: RoveMark(size: 76)),
                     const SizedBox(height: 24),
                   ],
                   Text(
                     fields
                         ? '手动连接'
+                        : saved
+                        ? '我的电脑'
                         : widget.addTo != null
                         ? '添加电脑'
                         : '接回你的工作',
-                    textAlign: TextAlign.center,
+                    textAlign: saved ? TextAlign.start : TextAlign.center,
                     style: theme.textTheme.headlineLarge,
                   ),
-                  const SizedBox(height: 28),
+                  SizedBox(height: saved ? 20 : 28),
                   if (saved) ...[
-                    for (final profile in _book.entries)
-                      Card(
-                        child: ListTile(
-                          leading: const RoveIconTile(Icons.computer_rounded),
-                          onTap: _busy
-                              ? null
-                              : () {
-                                  _choose(profile);
-                                  _openSaved(only: profile);
-                                },
-                          title: Text(
-                            profile.alias.isEmpty && _book.entries.length == 1
-                                ? '我的电脑'
-                                : profile.name,
-                          ),
-                          subtitle: Text(
-                            profile.endpoint,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Icon(
-                            profile.endpoint == _savedEndpoint
-                                ? Icons.verified_user_outlined
-                                : Icons.chevron_right,
-                            color: scheme.primary,
-                          ),
+                    Card(
+                      clipBehavior: Clip.antiAlias,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: MediaQuery.sizeOf(context).height * .43,
+                        ),
+                        child: ListView.separated(
+                          primary: false,
+                          shrinkWrap: true,
+                          itemCount: _book.entries.length,
+                          separatorBuilder: (_, _) =>
+                              const Divider(indent: 68, endIndent: 16),
+                          itemBuilder: (_, i) {
+                            final profile = _book.entries[i];
+                            return MachineTile(
+                              key: ValueKey(profile.endpoint),
+                              profile: profile,
+                              label: _book.label(profile),
+                              preferred:
+                                  profile.id.isNotEmpty &&
+                                  profile.id == _book.preferred,
+                              onTap: _busy
+                                  ? null
+                                  : () {
+                                      _choose(profile);
+                                      _openSaved(only: profile);
+                                    },
+                              trailing: PopupMenuButton<String>(
+                                tooltip: '管理 ${_book.label(profile)}',
+                                enabled: !_busy,
+                                onSelected: (action) => action == 'name'
+                                    ? _rename(profile)
+                                    : _forget(profile),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'name',
+                                    child: Text('修改备注'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'remove',
+                                    child: Text('移除电脑'),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
                         ),
                       ),
+                    ),
                     const SizedBox(height: 20),
                   ],
                   if (fields) ...[
@@ -579,7 +651,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       TextField(
                         controller: _name,
                         enabled: !_busy,
-                        decoration: const InputDecoration(labelText: '设备名称'),
+                        decoration: const InputDecoration(
+                          labelText: '本机名称（显示在电脑上）',
+                        ),
                       ),
                     ],
                     if (!kIsWeb)
@@ -592,12 +666,6 @@ class _ConnectionPageState extends State<ConnectionPage> {
                                   setState(() => _remember = value == true),
                         title: const Text('在此设备安全保存连接'),
                         subtitle: const Text('仅保存在本机安全存储中。'),
-                      ),
-                    if (_savedEndpoint != null)
-                      TextButton.icon(
-                        onPressed: _busy ? null : _forget,
-                        icon: const Icon(Icons.delete_outline),
-                        label: const Text('清除本机保存的连接'),
                       ),
                     if (kIsWeb)
                       Padding(
@@ -645,49 +713,48 @@ class _ConnectionPageState extends State<ConnectionPage> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.arrow_forward_rounded, size: 20),
-                      label: Text(_connecting ? '正在连接…' : '连接工作台'),
+                      label: Text(
+                        _connecting
+                            ? '正在连接…'
+                            : saved && _book.entries.length > 1
+                            ? '连接全部电脑'
+                            : '连接工作台',
+                      ),
                     ),
 
                   if (!kIsWeb) ...[
-                    if (!fields && !saved)
-                      FilledButton.icon(
-                        onPressed: _busy ? null : () => _invite(),
-                        icon: const Icon(Icons.qr_code_scanner_rounded),
-                        label: const Text('扫码配对'),
+                    const SizedBox(height: 12),
+                    if (saved)
+                      Wrap(
+                        alignment: WrapAlignment.spaceEvenly,
+                        children: [
+                          TextButton.icon(
+                            onPressed: _busy ? null : () => _invite(),
+                            icon: const Icon(
+                              Icons.qr_code_scanner_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('扫码配对'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _busy ? null : _toggleManual,
+                            icon: const Icon(Icons.keyboard_outlined, size: 18),
+                            label: const Text('手动连接'),
+                          ),
+                        ],
                       )
-                    else if (!fields) ...[
-                      const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        onPressed: _busy ? null : () => _invite(),
-                        icon: const Icon(Icons.qr_code_scanner_rounded),
-                        label: const Text('扫码配对'),
+                    else ...[
+                      if (!fields)
+                        FilledButton.icon(
+                          onPressed: _busy ? null : () => _invite(),
+                          icon: const Icon(Icons.qr_code_scanner_rounded),
+                          label: const Text('扫码配对'),
+                        ),
+                      TextButton(
+                        onPressed: _busy ? null : _toggleManual,
+                        child: Text(fields ? '返回' : '手动连接'),
                       ),
                     ],
-                    const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: _busy
-                          ? null
-                          : () => setState(() {
-                              _manual = !fields;
-                              _paired = null;
-                              _ticket = false;
-                              _token.clear();
-                              _error = null;
-                              _endpoint.text =
-                                  _savedEndpoint ??
-                                  const String.fromEnvironment('ROVE_ENDPOINT');
-                              _remember =
-                                  widget.addTo != null ||
-                                  _savedEndpoint != null;
-                            }),
-                      child: Text(
-                        fields
-                            ? '返回'
-                            : saved
-                            ? '管理连接'
-                            : '手动连接',
-                      ),
-                    ),
                   ],
                 ],
               ),

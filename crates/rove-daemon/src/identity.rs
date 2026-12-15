@@ -16,6 +16,7 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub(crate) struct Identity {
     admin_hash: String,
+    machine_name: Option<String>,
     store: StoreHandle,
     pub revocations: watch::Sender<u64>,
     attempts: Arc<Mutex<(Instant, u32)>>,
@@ -50,10 +51,26 @@ pub(crate) fn secret(bytes: usize) -> Result<String, ApiError> {
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn display_name(value: &str) -> Option<String> {
+    let name = value.trim();
+    (!name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
 impl Identity {
     pub fn new(store: StoreHandle, admin: &str) -> Self {
+        let machine_name = std::env::var("ROVE_MACHINE_NAME")
+            .ok()
+            .and_then(|name| display_name(&name))
+            .or_else(|| {
+                std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .and_then(|name| display_name(&name))
+            })
+            .or_else(|| std::env::var("HOSTNAME").ok().and_then(|name| display_name(&name)));
         Self {
             store,
+            machine_name,
             admin_hash: hash(admin),
             revocations: watch::channel(0).0,
             attempts: Arc::new(Mutex::new((Instant::now(), 0))),
@@ -153,7 +170,8 @@ pub(crate) async fn current(
         })
         .await?;
     Ok(Json(
-        json!({"id":principal.id,"machine_id":machine,"scope":principal.scope,"admin":principal.admin(),"control":principal.control()}),
+        json!({"id":principal.id,"machine_id":machine,"machine_name":state.identity.machine_name,
+            "scope":principal.scope,"admin":principal.admin(),"control":principal.control()}),
     ))
 }
 
@@ -521,6 +539,14 @@ mod tests {
     }
 
     #[test]
+    fn machine_label_is_bounded_and_single_line() {
+        assert_eq!(display_name(" 工作站\n").as_deref(), Some("工作站"));
+        assert_eq!(display_name("  "), None);
+        assert_eq!(display_name("x\ny"), None);
+        assert_eq!(display_name(&"a".repeat(129)), None);
+    }
+
+    #[test]
     fn pairing_accepts_only_bounded_secure_origins() {
         for value in [
             "http://host",
@@ -618,6 +644,11 @@ mod tests {
         let (status, identity) = request(&router, "/v1/identity", token, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(identity["control"], false);
+        let (_, admin) = request(&router, "/v1/identity", ADMIN, None).await;
+        assert!(identity["machine_id"].is_string());
+        assert_eq!(identity["machine_id"], admin["machine_id"]);
+        assert!(identity.get("machine_name").is_some());
+        assert_eq!(identity["machine_name"], admin["machine_name"]);
         assert_eq!(
             request(&router, "/v1/tasks", token, Some(json!({})))
                 .await

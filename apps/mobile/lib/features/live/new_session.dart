@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/controller.dart';
 import 'choices.dart';
+import 'reasoning.dart';
 
 class NewSessionSheet extends StatefulWidget {
   const NewSessionSheet({
@@ -20,6 +21,8 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
   late Json workspace = roots.first;
   final providers = {'codex': 'Codex'};
   String agent = 'codex', model = '';
+  String? effort;
+  bool? fast;
   String? error;
   bool loading = true;
   @override
@@ -199,6 +202,7 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
   @override
   Widget build(BuildContext context) {
     final models = objects(c.catalog['models']);
+    final selected = catalogModel(models, model);
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
@@ -261,8 +265,20 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
                     for (final m in models)
                       option(field(m, 'id'), field(m, 'name', field(m, 'id'))),
                   ], selected: model);
-                  if (mounted && value != null) setState(() => model = value);
+                  if (mounted && value != null && value != model)
+                    setState(() {
+                      model = value;
+                      effort = null;
+                      fast = null;
+                    });
                 },
+              ),
+              ReasoningControls(
+                model: selected,
+                effort: effort,
+                fast: fast ?? fastEnabled(selected, selected?['default_tier']),
+                onEffort: (value) => setState(() => effort = value),
+                onFast: (value) => setState(() => fast = value),
               ),
             ],
             if (error != null)
@@ -275,6 +291,8 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
               onPressed: () => Navigator.pop(context, <String, dynamic>{
                 'workspace_id': workspace['id'],
                 if (agent == 'codex' && model.isNotEmpty) 'model': model,
+                if (agent == 'codex' && effort != null) 'effort': effort,
+                if (agent == 'codex' && fast != null) 'fast': fast,
                 if (agent != 'codex') ...{
                   'profile': agent,
                   'name': 'Rove $agent',

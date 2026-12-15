@@ -110,7 +110,7 @@ function controls() {
   $("prompt").readOnly = state.sending && !task;
   for (const row of $("task-list").children) if (row.tagName === "BUTTON") row.disabled = state.sending || uploading;
   $("workspace").disabled = Boolean(task) || state.sending;
-  $("model").disabled = $("effort").disabled = running || state.sending || !state.identity.control || !live || state.archiveView;
+  $("model").disabled = $("effort").disabled = $("fast").disabled = running || state.sending || !state.identity.control || !live || state.archiveView;
   $("open-session").hidden = !task; $("open-session").disabled = state.sending;
   $("task-title").textContent = task?.title || "开始一项工作";
   $("task-meta").textContent = task ? `${task.workspace.name} · ${task.model || "Codex"} · ${!live || task.origin === "history" ? "原生历史记录" : task.origin === "existing" ? "与电脑终端共享原执行" : "Rove 创建的会话"}` : "从左侧接回已有会话，或新建任务。";
@@ -328,7 +328,8 @@ function stream() {
         state.task.cursor = message.cursor;
         const event = message.event;
         if (event.type === "state") {
-          Object.assign(state.task, event.task, { requests: event.requests, turn_id: event.turn_id, error: event.error, collaboration_mode: event.collaboration_mode, goal: event.goal });
+          Object.assign(state.task, event.task, { requests: event.requests, turn_id: event.turn_id, error: event.error, collaboration_mode: event.collaboration_mode, effort: event.effort, service_tier: event.service_tier, goal: event.goal });
+          renderFast();
           updateSummary(event.task); renderRequests(); controls();
           nativeError(event.error);
         } else if (event.type === "item") putItem(event.item);
@@ -358,6 +359,7 @@ async function selectTask(id, archived = state.listMode === "archived", uploadTr
   if (typeof uploadBusy !== "undefined" && uploadBusy && id !== state.selected && !uploadTransition) throw new Error("附件正在上传，请完成或取消后再切换会话。");
   state.autoFollow = true;
   stashDraft(); closeStream(); state.selected = id; state.retries = 0; state.task = null;
+  delete $("fast").dataset.override;
   state.archiveView = archived; $("model").value = ""; $("effort").value = ""; renderEfforts();
   $("collaboration-mode").value = "";
   $("prompt").value = state.draft.get(id) || "";
@@ -374,6 +376,8 @@ function newTask(internal = false) {
   state.autoFollow = true;
   stashDraft(); closeStream(); state.selected = null; state.task = null; state.connected = state.engine;
   state.archiveView = false;
+  delete $("fast").dataset.override;
+  renderEfforts();
   $("collaboration-mode").value = "";
   releaseMedia($("messages"));
   if (!state.workspaces.some(workspace => workspace.id === $("workspace").value)) $("workspace").value = state.workspaces[0]?.id || "";
@@ -404,6 +408,7 @@ async function sendMessage(event) {
   const text = $("prompt").value; if (!composerHasInput() || state.sending || !state.connected) return;
   if (!state.identity.control) return;
   const settings = { ...($("model").value ? { model: $("model").value } : {}), ...($("effort").value ? { effort: $("effort").value } : {}), ...($("collaboration-mode").value ? { collaboration_mode: $("collaboration-mode").value } : {}) };
+  if (!$("fast").hidden && $("fast").dataset.override !== undefined) settings.fast = $("fast").checked;
   if (encoder.encode(text).length > 8192) { showError(new Error("单条消息最多 8 KiB，请缩短后发送。")); return; }
   state.sending = true; clearError(); controls();
   let operation;
@@ -424,6 +429,7 @@ async function sendMessage(event) {
     operation = state.lastAttempt?.kind === "message" && state.lastAttempt.key === key ? state.lastAttempt.operation : { path: `/v1/tasks/${encodeURIComponent(task.id)}/messages`, body: { command_id: uuid(), ...payload } };
     state.lastAttempt = { kind: "message", key, operation };
     await api(operation.path, operation.body);
+    if (state.selected === task.id && "fast" in payload) delete $("fast").dataset.override;
     sentAttachments(task.id, input.filter(part => part.file_id).map(part => part.file_id));
     clearInputParts(task.id);
     state.lastAttempt = null;
