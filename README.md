@@ -133,7 +133,7 @@ See the [build guide](docs/build.md) (in Chinese) for toolchain versions, signin
 
 ## Sponsors
 
-[![Powered by DartNode](https://dartnode.com/branding/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
+[![Powered by DartNode](docs/assets/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
 
 ## License
 

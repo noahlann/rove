@@ -124,7 +124,7 @@ bash scripts/build-android.sh         # 构建 Android ARM64 调试包
 
 ## 赞助商
 
-[![Powered by DartNode](https://dartnode.com/branding/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
+[![Powered by DartNode](docs/assets/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
 
 ## 开源协议
 
