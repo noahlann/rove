@@ -6,7 +6,6 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/build.md">构建客户端</a> ·
   <a href="CONTRIBUTING.md">参与共建</a> ·
-  <a href="#赞助商">赞助商</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -121,10 +120,6 @@ bash scripts/build-android.sh         # 构建 Android ARM64 调试包
 ## 参与共建
 
 欢迎提交 [Issue](https://github.com/noahlann/rove/issues) 或 Pull Request。反馈会话不同步时，请说明 CLI 版本、接入方式，以及问题出现在电脑还是手机。不要贴原始会话、连接密钥或带个人信息的截图。复现和测试约定见 [贡献指南](CONTRIBUTING.md)。
-
-## 赞助商
-
-[![Powered by DartNode](docs/assets/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
 
 ## 开源协议
 

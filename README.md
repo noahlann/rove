@@ -6,7 +6,6 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/build.md">Build the client</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
-  <a href="#sponsors">Sponsors</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -130,10 +129,6 @@ See the [build guide](docs/build.md) (in Chinese) for toolchain versions, signin
 ## Contributing
 
 [Open an issue](https://github.com/noahlann/rove/issues) or submit a pull request. For session sync problems, include your CLI version, how you connected, and whether the problem appeared on your computer or phone. Keep raw transcripts, connection secrets, and screenshots with personal information out of reports. See the [contributing guide](CONTRIBUTING.md) for reproduction steps and testing conventions.
-
-## Sponsors
-
-[![Powered by DartNode](docs/assets/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
 
 ## License
 
