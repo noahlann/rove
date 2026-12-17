@@ -33,7 +33,26 @@ These screenshots come from a HarmonyOS device running with isolated sample data
 
 Download the server and mobile packages for your devices from [GitHub Releases](https://github.com/noahlann/rove/releases/latest). The server includes a web client. With a prebuilt package, you need Node.js 22.12+ and a configured Codex CLI. You can skip installing Rust and Flutter.
 
-### 1. Start the desktop service
+### Install the desktop service
+
+For Linux x64 or ARM64 archives containing `rove`, open the extracted directory as your usual Codex user. This requires a working `systemctl --user`. Substitute your project directory and your HTTPS origin from step 2.
+
+```bash
+./rove install --workspace "/absolute/path/to/project" --origin https://rove.example.com --name "Studio"
+export PATH="$HOME/.local/bin:$PATH"
+rove status
+rove pair
+```
+
+All install flags are optional. The service waits for shared Codex by default. Start Codex on the computer and check for `shared_codex` and `history=true` in `rove status`. Each computer needs its own reachable HTTPS origin for pairing. Run `rove pair` for read-only access or `rove pair --control` for interactive access. Each QR code works once and expires after five minutes.
+
+Use `rove config` to inspect settings. Edit `~/.config/rove/desktop.env` ([example](config/service.env.example)), then run `rove restart`. An empty workspace setting uses a dedicated empty directory. Push Kit reads `~/.config/rove/push.env`. Run `rove start`, `rove stop` or `rove logs` as needed. To upgrade, run `./rove install` from the new package. This restarts the service. Remove any hooks you installed before running `rove uninstall`. Configuration, pairings and the database in `~/.local/share/rove/desktop` survive removal.
+
+The systemd user manager starts the service. WSL requires systemd. Installation leaves Windows startup and WSL lifetime unchanged. Existing custom units are preserved. The foreground launcher uses a separate database under `.rove/emulator`. Stop the previous instance before switching and pair again for a new database.
+
+### 1. Start in the foreground
+
+Skip this step if you installed the service. These commands also work with older archives.
 
 Use Linux or Windows with WSL 2. Sign in to the Codex CLI and make sure it supports `codex app-server`. Run the following commands on Linux or inside WSL.
 
@@ -62,7 +81,7 @@ By default, Rove looks for an existing Codex control socket. If it can't find on
 
 Set up an HTTPS address your phone can reach. Use your own reverse proxy or tunnel to forward requests to `127.0.0.1:19527` on your computer. Preserve the WebSocket upgrade and authentication headers. Rove doesn't provide a public relay. Keep the local HTTP port off the public internet.
 
-Type `quit` in the service console. Replace the example domain with your own and restart the service.
+For the installed service, set the origin and run `rove pair`. The following instructions apply to the foreground launcher. Type `quit` in the service console. Replace the example domain with your own and restart the service.
 
 ```bash
 export ROVE_PUBLIC_ORIGIN=https://rove.example.com

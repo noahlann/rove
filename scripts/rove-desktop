@@ -11,6 +11,10 @@ if [[ "${1:-}" == cli ]]; then
   shift
   exec bash "$scripts/rove-cli" "$@"
 fi
+if [[ "${1:-}" == service ]]; then
+  shift
+  exec node "$scripts/rove-service.mjs" "$@"
+fi
 cd -- "$scripts/.."
 case "${1:-start}" in
   status)

@@ -31,9 +31,28 @@ HarmonyOS 真机截图，使用隔离的示例数据。这里修的是搜索结�
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/noahlann/rove/releases/latest) 下载对应架构的服务端和手机端。Linux / WSL 用户解压后进入目录，设置 `ROVE_WORKSPACE_ROOT`，直接运行 `scripts/rove-desktop start --no-push`。服务端包内含 Web 客户端，无需 Rust 或 Flutter。使用预编译包仍需 Node.js 22.12+ 和已配置的 Codex CLI。
+从 [GitHub Releases](https://github.com/noahlann/rove/releases/latest) 下载对应架构的服务端和手机端。服务端包内含 Web 客户端，无需 Rust 或 Flutter。使用预编译包仍需 Node.js 22.12+ 和已配置的 Codex CLI。
 
-### 1. 启动电脑端
+### 安装为后台服务
+
+在带有 `rove` 入口的 Linux x64 / ARM64 包中，以平时运行 Codex 的用户进入解压目录。需要可用的 `systemctl --user`。把项目目录和 HTTPS 地址换成自己的，转发配置见下方第 2 步。
+
+```bash
+./rove install --workspace "/absolute/path/to/project" --origin https://rove.example.com --name "Studio"
+export PATH="$HOME/.local/bin:$PATH"
+rove status
+rove pair
+```
+
+所有安装参数均可省略。默认等待共享 Codex，启动电脑上的 Codex 后用 `rove status` 确认 `shared_codex` 和 `history=true`。每台电脑各用一个可访问的地址。设置地址后用 `rove pair` 生成只读码，需要交互权限用 `rove pair --control`。二维码五分钟内有效，只可使用一次。
+
+用 `rove config` 查看配置。编辑 [服务配置示例](config/service.env.example) 对应的 `~/.config/rove/desktop.env` 后执行 `rove restart`。留空工作区会使用独立的空目录。推送仍读取 `~/.config/rove/push.env`。日常管理用 `rove start`、`rove stop`、`rove logs`。升级时在新包中运行 `./rove install`，服务会重启。卸载前先移除自行安装的 Hook，再运行 `rove uninstall`，配置和 `~/.local/share/rove/desktop` 下的配对与数据库会保留。
+
+服务随 systemd 用户管理器启动。WSL 需要启用 systemd，安装器不会设置 Windows 登录启动或保活。已有手写服务会保留。前台启动的数据库位于原目录的 `.rove/emulator`，与安装版独立，切换方式前先停止旧实例，新数据库需要重新配对。旧版发行包可用下方前台命令。
+
+### 1. 前台启动电脑端
+
+使用安装版可跳过这一步。旧版预编译包解压后，设置 `ROVE_WORKSPACE_ROOT` 为已有项目的绝对路径，运行 `scripts/rove-desktop start --no-push`。
 
 推荐 Linux 或 Windows + WSL 2。需要 Git、Rust（使用 rustup 读取仓库的工具链版本）、C 编译工具、Node.js 22.12+，以及已登录、可运行 `codex app-server` 的 Codex CLI。以下命令在 Linux 或 WSL 内执行。
 
@@ -53,7 +72,7 @@ scripts/rove-desktop start --no-push
 
 准备一个手机能访问的 HTTPS 地址，通过自己的反向代理或隧道转发到电脑的 `127.0.0.1:19527`，保留 WebSocket 升级和认证头。Rove 不提供公共中转服务。不要直接把本地 HTTP 端口暴露到公网。
 
-先在运行服务的窗口输入 `quit`，再用实际域名替换下面的示例地址：
+安装版配置好地址后执行 `rove pair`。以下操作只适用于前台版。先在运行服务的窗口输入 `quit`，再用实际域名替换下面的示例地址：
 
 ```bash
 export ROVE_PUBLIC_ORIGIN=https://rove.example.com

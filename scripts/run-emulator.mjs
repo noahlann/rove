@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:net';
+import {dataDir, pairingOrigin, serveDesktop, settings, sharedReady, showQR} from './desktop-service.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { bundleName } = JSON.parse(readFileSync(resolve(root,'apps/mobile/ohos/AppScope/app.json5'),'utf8')).app;
@@ -17,19 +18,12 @@ if (!/^[a-zA-Z]\w*(?:\.[a-zA-Z]\w*){2}$/.test(bundleName)) throw new Error('Expe
 const target = process.env.ROVE_EMULATOR || '127.0.0.1:5555';
 const desktop=process.argv.includes('--desktop');
 const emulator=!desktop || process.argv.includes('--emulator');
+const service = desktop && !emulator && process.argv.includes('--service') ? settings() : null;
 const configPath = resolve(root, '.rove/desktop.env');
-const localConfig = desktop && existsSync(configPath)
+const localConfig = desktop && !service && existsSync(configPath)
   ? parseEnv(readFileSync(configPath, 'utf8')) : {};
 const origin = process.env.ROVE_PUBLIC_ORIGIN ?? localConfig.ROVE_PUBLIC_ORIGIN;
-let publicOrigin;
-if (desktop && origin) {
-  const url = URL.parse(origin);
-  if (!url || url.protocol !== 'https:' || url.username || url.password ||
-      url.pathname !== '/' || url.search || url.hash || url.origin.length > 256 ||
-      !/^https:\/\/[a-zA-Z0-9.:\[\]-]+\/?$/.test(origin))
-    throw new Error('ROVE_PUBLIC_ORIGIN must be an HTTPS origin without credentials or a path.');
-  publicOrigin = url.origin;
-}
+const publicOrigin = service ? service.origin : desktop && pairingOrigin(origin);
 const port = desktop ? 19527 : Number(process.env.ROVE_EMULATOR_PORT || 24867);
 if (!/^127\.0\.0\.1:\d+$/.test(target) || !Number.isInteger(port) || port < 1024 || port > 65535)
   throw new Error('Expected a local emulator and a valid TCP port');
@@ -43,14 +37,18 @@ const base = 'http://' + address;
 const devicePort=desktop?24867:port;
 const rule = 'tcp:' + devicePort;
 const destination = 'tcp:' + port;
-const data = resolve(process.env.ROVE_EMULATOR_DATA || resolve(root,'.rove/emulator'));
+const data = service ? dataDir : resolve(process.env.ROVE_EMULATOR_DATA || resolve(root,'.rove/emulator'));
 const packaged = resolve(root, 'rove-daemon');
-const binary = resolve(process.env.ROVE_DAEMON || (existsSync(packaged) ? packaged : resolve(root,'target/debug/rove-daemon')));
+const binary = service ? packaged : resolve(process.env.ROVE_DAEMON || (existsSync(packaged) ? packaged : resolve(root,'target/debug/rove-daemon')));
 if (!existsSync(binary)) throw new Error('Run cargo build --locked -p rove-daemon first');
 if (emulator && !hdc('list','targets','-v').split('\n').some(s=>s.startsWith(target+'\t') && s.includes('Connected')))
   throw new Error('Start RovePhone in DevEco Device Manager first');
 if (emulator && hdc('fport','ls').includes(rule+' ')) throw new Error('Port forwarding already in use');
 process.umask(0o077);
+if (service && !sharedReady(service)) {
+  console.log('Waiting for shared Codex at '+service.control);
+  while (!sharedReady(service)) await sleep(5000);
+}
 // Never probe an existing listener with the new admin credential.
 const probe = createServer();
 probe.listen(port, '127.0.0.1');
@@ -68,6 +66,11 @@ const env = { ...process.env, ROVE_PUSH_MODE:pushMode };
 env.ROVE_MACHINE_NAME ??= localConfig.ROVE_MACHINE_NAME || hostname();
 if(desktop) env.ROVE_WINDOWS_NOTIFY ??= '1';
 if(desktop) env.ROVE_CODEX_AUDIO ??= localConfig.ROVE_CODEX_AUDIO ?? '0';
+if (service) Object.assign(env, {
+  CODEX_HOME:service.codexHome, ROVE_CODEX_MODE:service.mode,
+  ROVE_MACHINE_NAME:service.name || hostname(), ROVE_CODEX_AUDIO:service.audio,
+  ROVE_WINDOWS_NOTIFY:process.env.WSL_DISTRO_NAME ? '1' : '0'
+});
 if (account && !process.argv.includes('--no-push')) {
   if (!['test','production'].includes(pushMode)) throw new Error('Use test or production for ROVE_PUSH_MODE');
   env.ROVE_HUAWEI_SERVICE_ACCOUNT = account;
@@ -75,11 +78,12 @@ if (account && !process.argv.includes('--no-push')) {
 } else delete env.ROVE_HUAWEI_SERVICE_ACCOUNT;
 const child = spawn(binary,['--codex'],{cwd:root,stdio:['ignore','inherit','inherit'],env:{
   ...env, ROVE_TOKEN:token,ROVE_LISTEN:address,ROVE_DATABASE:resolve(data,'rove.db'),
-  ROVE_WORKSPACE_ROOT:resolve(process.env.ROVE_WORKSPACE_ROOT || root)
+  ROVE_WORKSPACE_ROOT:service ? service.workspace : resolve(process.env.ROVE_WORKSPACE_ROOT || root)
 }});
 const exited = once(child,'exit');
 let forwarded = false;
 let consoleInput;
+let desktopControl;
 let qrExpiry;
 let qrGeneration = 0;
 function hideCode() {
@@ -113,6 +117,7 @@ try {
     console.log('Push Kit: '+pushMode+' | requested category: '+(push.requested_category ?? 'unknown (update daemon)')+' | entitlement and delivery not verified');
   }
   if(desktop){
+    if (service) desktopControl = await serveDesktop(base, headers, publicOrigin);
     const voice=await fetch(base+'/v1/voice',{headers,redirect:'error',signal:AbortSignal.timeout(3000)});
     if(voice.ok){
       const info=await voice.json();
@@ -130,7 +135,7 @@ try {
       }
       console.log(ready?'Windows localhost: ready':'Windows localhost unavailable. Check WSL forwarding.');
     }
-    if(process.stdin.isTTY && process.stdout.isTTY){
+    if(!service && process.stdin.isTTY && process.stdout.isTTY){
       console.log('Enter qr for read-only pairing, control for interactive pairing, clear to hide, or quit.');
       console.log('Enter workspace /absolute/path to register a project directory on this computer.');
       console.log('Enter sound to check notification sound, sound on or sound off to change it for all devices.');
@@ -196,12 +201,7 @@ try {
           qrExpiry=setTimeout(hideCode,expiry-Date.now());
           console.clear();
           console.log(publicOrigin+' | '+body.scope+' | single use, 5 min');
-          const light='0'.repeat(rows.length+8);
-          const bits=[light,light,light,light,...rows.map(line=>'0000'+line+'0000'),light,light,light,light,light];
-          for(let i=0;i<bits.length;i+=2){
-            const line=[...bits[i]].map((v,j)=>' ▄▀█'[Number(v)*2+Number(bits[i+1][j])]).join('');
-            console.log('\x1b[30;107m'+line+'\x1b[0m');
-          }
+          showQR(rows);
         }catch{console.error('Pairing unavailable. Check service status or wait for previous codes to expire.');}
       });
     }
@@ -236,6 +236,7 @@ try {
   console.error('Rove: '+error.message);
   process.exitCode = child.exitCode || 1;
 } finally {
+  desktopControl?.close();
   hideCode();
   consoleInput?.close();
   stop();
