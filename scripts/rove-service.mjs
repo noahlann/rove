@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-import {accessSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+import {accessSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {homedir} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {basename, dirname, join, resolve} from 'node:path';
 import {parseArgs, parseEnv} from 'node:util';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {configPath, dataDir, desktopRequest, settings, sharedReady, showQR} from './desktop-service.mjs';
+import {downloadRelease, latestTag, newer, readRelease, sourceRelease} from './rove-update.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const home = homedir();
@@ -14,11 +15,15 @@ const app = join(home, '.local/lib/rove');
 const bin = join(home, '.local/bin/rove');
 const unit = join(process.env.XDG_CONFIG_HOME || join(home,'.config'), 'systemd/user/rove.service');
 const marker = '# Managed by rove install v1';
+const timer = join(dirname(unit),'rove-update.timer');
+const updater = join(dirname(unit),'rove-update.service');
 const [action='help', ...args] = process.argv.slice(2);
 const usage = [
   'Rove desktop for Linux / WSL with systemd --user (Node.js 22.12+)',
   './rove install [--workspace DIR] [--origin https://HOST] [--name NAME]',
   'rove status | config | start | stop | restart | logs | uninstall',
+  'rove update [--check]    Install or check the latest stable GitHub release',
+  'rove auto-update on|off|status    Daily when idle (off by default)',
   'rove pair [--control]     Single-use QR, read-only by default',
   'rove hooks status|install|remove [codex|claude|grok]',
   'Config: '+configPath+'  (edit, then run rove restart)',
@@ -27,11 +32,22 @@ const usage = [
 
 const exists = path => Boolean(lstatSync(path, {throwIfNoEntry:false}));
 const mkdir = dir => mkdirSync(dir, {recursive:true,mode:0o700});
-const managed = () => exists(unit) && lstatSync(unit).isFile() && readFileSync(unit,'utf8').startsWith(marker+'\n');
+const managed = (path=unit) => exists(path) && lstatSync(path).isFile() && readFileSync(path,'utf8').startsWith(marker+'\n');
 function systemctl(...args) {
   return execFileSync('systemctl', ['--user', ...args], {
     encoding:'utf8', stdio:['ignore','pipe','inherit'], timeout:35000,
   }).trim();
+}
+
+function lockInstallation() {
+  mkdir(dirname(app));
+  // flock acts on the inherited file description. Keep it open until this CLI exits.
+  const lock = openSync(app+'.lock',constants.O_CREAT|constants.O_RDWR|constants.O_NOFOLLOW,0o600);
+  try { execFileSync('flock',['-n','3'],{stdio:['ignore','ignore','inherit',lock]}); }
+  catch (e) {
+    if (e.status===1) throw Error('Another Rove service operation is in progress.');
+    throw e;
+  }
 }
 
 function checkOwnership() {
@@ -44,6 +60,54 @@ function checkOwnership() {
     throw Error('Existing directory left untouched: '+app);
   const loaded = systemctl('show','rove.service','-p','FragmentPath','--value');
   if (loaded && loaded!==unit) throw Error('Another rove.service is installed: '+loaded);
+}
+
+function installedRelease() {
+  checkOwnership();
+  if (!managed() || !exists(app) || !exists(bin)) throw Error('Run ./rove install first.');
+  if (process.platform!=='linux' || !['x64','arm64'].includes(process.arch))
+    throw Error('Online updates require Linux x64 or ARM64.');
+  return readRelease(app);
+}
+
+function autoUpdate(mode) {
+  if (!['on','off','status'].includes(mode)) throw Error(usage);
+  for (const path of [timer,updater]) {
+    const loaded = systemctl('show',basename(path),'-p','FragmentPath','--value');
+    if ((exists(path) && !managed(path)) || (loaded && loaded!==path))
+      throw Error('Custom update unit left untouched: '+(loaded || path));
+  }
+  if (mode==='status') {
+    const state = managed(timer) && systemctl('show','rove-update.timer','-p','UnitFileState','-p','ActiveState','-p','NextElapseUSecRealtime');
+    console.log('Automatic updates: '+(state && /^UnitFileState=enabled$/m.test(state) ? 'on' : 'off'));
+    if (state) console.log(state);
+    return;
+  }
+  if (mode==='off') {
+    if (managed(timer)) {
+      systemctl('disable','--now','rove-update.timer');
+      unlinkSync(timer);
+    }
+    if (managed(updater)) unlinkSync(updater);
+    systemctl('daemon-reload');
+    return console.log('Automatic updates: off');
+  }
+  const node = dirname(process.execPath);
+  if (/["\\%\r\n]/.test(node)) throw Error('Unsupported Node path');
+  writeFileSync(updater,[
+    marker,'[Unit]','Description=Update Rove from GitHub Releases','',
+    '[Service]','Type=oneshot','UMask=0077','TimeoutStartSec=10min',
+    'Environment="PATH='+node+':/usr/local/bin:/usr/bin:/bin"',
+    'ExecStart=%h/.local/lib/rove/rove update --scheduled','',
+  ].join('\n'));
+  writeFileSync(timer,[
+    marker,'[Unit]','Description=Check for Rove updates daily','',
+    '[Timer]','OnCalendar=daily','RandomizedDelaySec=1h','Persistent=true','',
+    '[Install]','WantedBy=timers.target','',
+  ].join('\n'));
+  systemctl('daemon-reload');
+  systemctl('enable','--now','rove-update.timer');
+  console.log('Automatic updates: on (daily). Check with rove auto-update status.');
 }
 
 function makeConfig(values) {
@@ -81,6 +145,39 @@ function serviceUnit() {
   ].join('\n');
 }
 
+function prepareRuntime(from, stage) {
+  const release = exists(join(from,'Cargo.toml')) && !exists(join(from,'release.json'))
+    ? sourceRelease(from) : readRelease(from);
+  const daemon = ['rove-daemon','target/release/rove-daemon','target/debug/rove-daemon']
+    .map(path=>join(from,path)).find(path=>existsSync(path));
+  if (!daemon) throw Error('Extract the Linux release or build rove-daemon first.');
+  accessSync(daemon, constants.X_OK);
+  execFileSync(daemon,['--help'],{timeout:5000});
+  // Copy only the runtime, never a checkout, local credentials or a previous database.
+  for (const file of ['rove','scripts/rove-desktop','scripts/rove-service.mjs','scripts/rove-update.mjs',
+    'scripts/desktop-service.mjs','scripts/run-emulator.mjs','scripts/rove-hooks.mjs','scripts/rove-hook.mjs',
+    'apps/mobile/ohos/AppScope/app.json5']) {
+    mkdir(dirname(join(stage,file)));
+    copyFileSync(join(from,file),join(stage,file));
+  }
+  copyFileSync(daemon,join(stage,'rove-daemon'));
+  if (existsSync(join(from,'client'))) cpSync(join(from,'client'),join(stage,'client'),{recursive:true});
+  writeFileSync(join(stage,'release.json'),JSON.stringify(release)+'\n');
+  writeFileSync(join(stage,'.installed-by-rove'),marker);
+  execFileSync(join(stage,'rove'),['--help'],{timeout:5000});
+}
+
+function swapRuntime(stage) {
+  const previous = stage+'.previous';
+  if (exists(app)) renameSync(app,previous);
+  try { renameSync(stage,app); }
+  catch (e) {
+    if (exists(previous)) renameSync(previous,app);
+    throw e;
+  }
+  return previous;
+}
+
 function install() {
   const {values} = parseArgs({args, options:{
     workspace:{type:'string'}, origin:{type:'string'}, name:{type:'string'},
@@ -96,31 +193,12 @@ function install() {
   if (config.workspace===join(dataDir,'workspace')) mkdir(config.workspace);
   if (!statSync(config.workspace).isDirectory()) throw Error('Invalid workspace: '+config.workspace);
   const service = serviceUnit();
-  const daemon = ['rove-daemon','target/release/rove-daemon','target/debug/rove-daemon']
-    .map(path=>join(root,path)).find(path=>existsSync(path));
-  if (!daemon) throw Error('Extract the Linux release or build rove-daemon first.');
-  accessSync(daemon, constants.X_OK);
-  execFileSync(daemon,['--help'],{timeout:5000});
   for (const path of [bin,unit,configPath,app]) mkdir(dirname(path));
   const stage = mkdtempSync(app+'.tmp-');
-  const previous = stage+'.previous';
   try {
-    // Copy only the runtime, never a checkout, local credentials or a previous database.
-    for (const file of ['rove','scripts/rove-desktop','scripts/rove-service.mjs','scripts/desktop-service.mjs',
-      'scripts/run-emulator.mjs','scripts/rove-hooks.mjs','scripts/rove-hook.mjs','apps/mobile/ohos/AppScope/app.json5']) {
-      mkdir(dirname(join(stage,file)));
-      copyFileSync(join(root,file),join(stage,file));
-    }
-    copyFileSync(daemon,join(stage,'rove-daemon'));
-    if (existsSync(join(root,'client'))) cpSync(join(root,'client'),join(stage,'client'),{recursive:true});
-    writeFileSync(join(stage,'.installed-by-rove'),marker);
+    prepareRuntime(root,stage);
     if (fresh) writeFileSync(configPath,source,{mode:0o600,flag:'wx'});
-    if (exists(app)) renameSync(app,previous);
-    try { renameSync(stage,app); }
-    catch (e) {
-      if (exists(previous)) renameSync(previous,app);
-      throw e;
-    }
+    const previous = swapRuntime(stage);
     if (!exists(bin)) symlinkSync(join(app,'rove'),bin);
     writeFileSync(unit,service);
     systemctl('daemon-reload');
@@ -136,20 +214,97 @@ function install() {
   console.log('Check with rove status. Run rove pair in a terminal after setting ROVE_PUBLIC_ORIGIN.');
 }
 
-async function requestWhenReady(scope) {
+async function requestWhenReady(scope, attempts=20) {
   for (let i=0; ; i++) {
     try { return await desktopRequest(scope); }
     catch (e) {
       // Only retry a failed connection, never a request that could have issued a ticket.
-      if (e.syscall!=='connect' || i>=20) throw e;
+      if (e.syscall!=='connect' || i>=attempts) throw e;
       await sleep(250);
     }
+  }
+}
+
+async function updateWindow(tag) {
+  const state = systemctl('show','rove.service','-p','ActiveState','--value');
+  if (state==='inactive') return {running:false};
+  if (state!=='active') return {defer:'Service is '+state+'.'};
+  const config = settings();
+  const status = await desktopRequest();
+  if (status.release!==tag) return {defer:'Running version differs from the installed version.'};
+  if (config.mode!=='shared' || (!status.waiting && status.mode!=='shared_codex'))
+    return {defer:'Managed or auto mode. Stop Rove when safe, then run rove update and rove start.'};
+  if (!status.waiting && (!status.connected || status.busy!==false))
+    return {defer:'Codex is disconnected, running a task or waiting for input.'};
+  return {running:true,waiting:status.waiting};
+}
+
+async function activate(stage,tag,window) {
+  const previous = swapRuntime(stage);
+  try {
+    if (window.running) {
+      systemctl('restart','rove.service');
+      const status = await requestWhenReady(undefined,80);
+      const ready = status.waiting ? window.waiting : status.connected && status.mode==='shared_codex';
+      if (status.release!==tag || !ready)
+        throw Error('Updated service did not become ready.');
+    }
+  } catch (error) {
+    renameSync(app,stage);
+    renameSync(previous,app);
+    try { systemctl('restart','rove.service'); }
+    catch (restart) { throw Error('Restored previous files but restart failed. '+restart.message); }
+    throw Error('Update failed. Restored previous release. '+error.message);
+  }
+  rmSync(previous,{recursive:true});
+}
+
+async function update() {
+  const {values} = parseArgs({args,options:{check:{type:'boolean'},scheduled:{type:'boolean'}}});
+  if (values.check && values.scheduled) throw Error(usage);
+  const current = installedRelease();
+  if (values.scheduled && (!managed(timer) || !managed(updater))) throw Error('Automatic updates are disabled.');
+  const tag = await latestTag();
+  console.log('Installed: '+current.tag+(current.source?' (source)':'')+' | GitHub: '+tag);
+  if (!newer(current,tag)) return console.log('No newer release.');
+  if (values.check) return console.log('Update available. Run rove update.');
+  const defer = reason=>{
+    if (!values.scheduled) process.exitCode = 1;
+    console.log('Update deferred. '+reason);
+  };
+  const before = await updateWindow(current.tag);
+  if (before.defer) return defer(before.defer);
+  if (!before.running && values.scheduled) return defer('Service stopped.');
+  const download = mkdtempSync(app+'.download-');
+  let stage;
+  try {
+    console.log('Downloading and verifying '+tag+' for linux-'+process.arch+'...');
+    const from = await downloadRelease(download,current,tag);
+    stage = mkdtempSync(app+'.tmp-');
+    prepareRuntime(from,stage);
+    // A new turn or approval may have arrived during the download.
+    if (installedRelease().tag!==current.tag) throw Error('Installation changed during download.');
+    const after = await updateWindow(current.tag);
+    if (after.defer || before.running!==after.running) return defer(after.defer || 'Service state changed.');
+    await activate(stage,tag,after);
+    console.log('Updated to '+tag+(after.running ? '.' : '. Service remains stopped.'));
+  } finally {
+    if (stage) rmSync(stage,{force:true,recursive:true});
+    rmSync(download,{force:true,recursive:true});
   }
 }
 
 async function main() {
   if (['help','--help','-h'].includes(action)) return console.log(usage);
   process.umask(0o077);
+  if (['install','start','restart','stop','uninstall','update','auto-update'].includes(action))
+    lockInstallation();
+  if (action==='update') return update();
+  if (action==='auto-update') {
+    if (args.length>1) throw Error(usage);
+    installedRelease();
+    return autoUpdate(args[0] || 'status');
+  }
   if (action==='install') return install();
   if (action==='config') {
     const local = join(root,'.rove/desktop.env');
@@ -201,6 +356,7 @@ async function main() {
       console.log('Custom service. Inspect its Codex connection with rove logs.');
       return;
     }
+    if (exists(join(app,'release.json'))) console.log('Rove '+readRelease(app).tag);
     if (/^ActiveState=(inactive|failed|deactivating)$/m.test(state)) {
       process.exitCode = 1;
       return console.log('Service stopped. Run rove start or check rove logs.');
@@ -208,6 +364,7 @@ async function main() {
     const config = settings();
     if (!sharedReady(config)) return console.log('Waiting for shared Codex at '+config.control);
     const v = await requestWhenReady();
+    if (v.waiting) return console.log('Waiting for shared Codex at '+config.control);
     console.log('Codex '+v.version+' | '+v.mode+' | connected='+v.connected+' | history='+v.history+' | current='+v.current);
     if (!v.connected) process.exitCode = 1;
     return;
@@ -216,6 +373,7 @@ async function main() {
   checkOwnership();
   if (!exists(unit)) throw Error('Run ./rove install first.');
   if (action!=='uninstall') return systemctl(action,'rove.service');
+  if (managed(timer) || managed(updater)) autoUpdate('off');
   systemctl('disable','--now','rove.service');
   unlinkSync(unit);
   systemctl('daemon-reload');

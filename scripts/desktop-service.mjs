@@ -45,7 +45,7 @@ export function showQR(rows) {
 }
 
 // Only the systemd user can enter RuntimeDirectory. Never persist the admin token.
-export async function serveDesktop(base, headers, origin) {
+export async function serveDesktop(base, headers, origin, release) {
   const dir = statSync(join(socket, '..'));
   if (dir.uid !== process.getuid() || (dir.mode & 0o077) || existsSync(socket))
     throw Error('Expected an empty private Rove runtime directory');
@@ -54,6 +54,8 @@ export async function serveDesktop(base, headers, origin) {
     const scope = req.method === 'POST' && /^\/pair\/(read|control)$/.exec(req.url)?.[1];
     const status = req.method === 'GET' && req.url === '/status';
     if (!status && !scope) return res.writeHead(404).end();
+    if (!base) return res.end(JSON.stringify(status
+      ? {release,waiting:true} : {error:'Waiting for shared Codex.'}));
     if (scope && !origin) return res.end(JSON.stringify({error:'Set ROVE_PUBLIC_ORIGIN in '+configPath+' and restart Rove.'}));
     try {
       const url = status ? '/v1/workbench' : '/v1/pairing/tickets';
@@ -62,7 +64,8 @@ export async function serveDesktop(base, headers, origin) {
       if (!r.ok) return res.end(JSON.stringify({error:'Rove HTTP '+r.status}));
       const v = await r.json();
       res.end(JSON.stringify(status ? {
-        connected:v.connected, mode:v.mode, version:v.version, history:v.capabilities.history,
+        release,connected:v.connected, mode:v.mode, version:v.version, history:v.capabilities.history,
+        busy:v.tasks.some(t=>t.pending_count!==0 || !['idle','archived','offline','interrupted','failed'].includes(t.status)),
         current:v.tasks.filter(t=>!['offline','archived'].includes(t.status)).length,
       } : {origin, rows:v.qr_rows, expires:v.expires_at_ms}));
     } catch {

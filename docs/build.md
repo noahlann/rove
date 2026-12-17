@@ -18,6 +18,14 @@ ROVE_DAEMON="$PWD/target/release/rove-daemon" scripts/rove-desktop start --no-pu
 
 服务数据库与附件默认保存在 `.rove/emulator/`，目录名沿用模拟器入口。不要让两份服务同时使用同一目录。Windows 的 `scripts\Rove.cmd` 默认使用 WSL 的默认发行版，可在 Windows 环境变量中设置 `ROVE_WSL_DISTRO`。在 WSL 内安装 CLI 和工具链。若 Windows 不能访问 WSL 的 localhost，先检查 WSL 的回环转发。
 
+### 服务端在线更新
+
+安装版通过 `rove update --check` 比较本机版本与 `noahlann/rove` 最新稳定版，执行 `rove update` 才安装。`rove auto-update on` 启用 systemd 用户定时器，每天本地午夜起一小时内随机检查一次。默认关闭。用 `rove auto-update status` 查看状态，用 `rove auto-update off` 关闭。通过 `journalctl --user -u rove-update.service -n 50 --no-pager` 查看自动更新日志。
+
+更新器从同一条 GitHub Release 获取 Linux 压缩包和 `SHA256SUMS`。校验依赖 GitHub HTTPS 和仓库发布权限，未提供独立签名。校验失败、任务忙、有待处理请求或受管执行仍在运行时保留原版。重启后通过私有控制接口核对版本和连接状态，失败时恢复旧程序并尝试重启。数据库 schema 变化时请先备份数据，再从新包手动安装。
+
+发布端用 `scripts/package-release.sh` 组合预先构建的 Linux x64、ARM64 服务和 Web 客户端。默认标签为 Cargo 版本 `vX.Y.Z`，仅修订安装包时可指定 `ROVE_RELEASE_TAG=vX.Y.Z+install.N`，其中 N 为递增正整数。包内 `release.json` 记录标签、架构和数据库版本。将两个压缩包与最终的 `SHA256SUMS` 放在匹配标签的 Release 中，再标为最新稳定版。源码安装只跟踪更高的基础版本。
+
 ### 电脑名称
 
 电脑服务默认向已认证的客户端提供主机名。在 `.rove/desktop.env` 或启动环境中设置 `ROVE_MACHINE_NAME="书房工作站"`，重启服务后重新连接即可更新。旧配对不需要重新扫码。手机上「我的电脑」每行的菜单可修改本机备注，清空备注会恢复电脑提供的名称。配对时填写的「本机名称」供电脑端识别这部手机。

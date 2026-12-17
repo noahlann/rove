@@ -46,9 +46,23 @@ rove pair
 
 所有安装参数均可省略。默认等待共享 Codex，启动电脑上的 Codex 后用 `rove status` 确认 `shared_codex` 和 `history=true`。每台电脑各用一个可访问的地址。设置地址后用 `rove pair` 生成只读码，需要交互权限用 `rove pair --control`。二维码五分钟内有效，只可使用一次。
 
-用 `rove config` 查看配置。编辑 [服务配置示例](config/service.env.example) 对应的 `~/.config/rove/desktop.env` 后执行 `rove restart`。留空工作区会使用独立的空目录。推送仍读取 `~/.config/rove/push.env`。日常管理用 `rove start`、`rove stop`、`rove logs`。升级时在新包中运行 `./rove install`，服务会重启。卸载前先移除自行安装的 Hook，再运行 `rove uninstall`，配置和 `~/.local/share/rove/desktop` 下的配对与数据库会保留。
+用 `rove config` 查看配置。编辑 [服务配置示例](config/service.env.example) 对应的 `~/.config/rove/desktop.env` 后执行 `rove restart`。留空工作区会使用独立的空目录。推送仍读取 `~/.config/rove/push.env`。日常管理用 `rove start`、`rove stop`、`rove logs`。卸载前先移除自行安装的 Hook，再运行 `rove uninstall`，配置和 `~/.local/share/rove/desktop` 下的配对与数据库会保留。
 
 服务随 systemd 用户管理器启动。WSL 需要启用 systemd，安装器不会设置 Windows 登录启动或保活。已有手写服务会保留。前台启动的数据库位于原目录的 `.rove/emulator`，与安装版独立，切换方式前先停止旧实例，新数据库需要重新配对。旧版发行包可用下方前台命令。
+
+### 服务端在线更新
+
+适用于 `rove install` 安装的 Linux / WSL 用户服务，需要 GNU tar 和 `flock`。旧版命令里没有 `update` 时，先在支持更新的新包中执行一次 `./rove install`，这一步会重启服务。
+
+```bash
+rove update --check       # 只比较本机版本与 GitHub 最新稳定版
+rove update               # 校验并安装新版，保留配置、配对和数据库
+rove auto-update on       # 开启每日自动更新，默认关闭
+rove auto-update status   # 查看开关和下次运行时间
+rove auto-update off      # 关闭自动更新
+```
+
+更新会短暂断开客户端。共享 Codex 正忙、有待处理请求或连接异常时会暂缓，自动更新在下个周期重试。`managed` 和 `auto` 模式请等任务结束后依次执行 `rove stop`、`rove update`、`rove start`。自动更新跳过已停止的服务。校验、回退和日志见[更新说明](docs/build.md#服务端在线更新)。
 
 ### 1. 前台启动电脑端
 

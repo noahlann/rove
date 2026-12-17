@@ -46,9 +46,23 @@ rove pair
 
 All install flags are optional. The service waits for shared Codex by default. Start Codex on the computer and check for `shared_codex` and `history=true` in `rove status`. Each computer needs its own reachable HTTPS origin for pairing. Run `rove pair` for read-only access or `rove pair --control` for interactive access. Each QR code works once and expires after five minutes.
 
-Use `rove config` to inspect settings. Edit `~/.config/rove/desktop.env` ([example](config/service.env.example)), then run `rove restart`. An empty workspace setting uses a dedicated empty directory. Push Kit reads `~/.config/rove/push.env`. Run `rove start`, `rove stop` or `rove logs` as needed. To upgrade, run `./rove install` from the new package. This restarts the service. Remove any hooks you installed before running `rove uninstall`. Configuration, pairings and the database in `~/.local/share/rove/desktop` survive removal.
+Use `rove config` to inspect settings. Edit `~/.config/rove/desktop.env` ([example](config/service.env.example)), then run `rove restart`. An empty workspace setting uses a dedicated empty directory. Push Kit reads `~/.config/rove/push.env`. Run `rove start`, `rove stop` or `rove logs` as needed. Remove any hooks you installed before running `rove uninstall`. Configuration, pairings and the database in `~/.local/share/rove/desktop` survive removal.
 
 The systemd user manager starts the service. WSL requires systemd. Installation leaves Windows startup and WSL lifetime unchanged. Existing custom units are preserved. The foreground launcher uses a separate database under `.rove/emulator`. Stop the previous instance before switching and pair again for a new database.
+
+### Update the server
+
+Linux and WSL services installed with `rove install` can update from GitHub Releases using GNU tar and `flock`. If your CLI predates `update`, run `./rove install` once from a package with update support. This restarts the service.
+
+```bash
+rove update --check       # Compare installed and latest stable versions
+rove update               # Verify and install the update
+rove auto-update on       # Enable daily updates (off by default)
+rove auto-update status   # Show timer state and next run
+rove auto-update off      # Disable daily updates
+```
+
+Updates briefly disconnect clients and preserve configuration, pairings and data. Rove defers updates while shared Codex is busy, has pending requests or loses its connection. The timer retries on its next run and skips stopped services. In `managed` or `auto` mode, wait for tasks to finish, then run `rove stop`, `rove update` and `rove start` in order. Inspect automatic updates with `journalctl --user -u rove-update.service`.
 
 ### 1. Start in the foreground
 

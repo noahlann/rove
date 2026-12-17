@@ -19,6 +19,7 @@ const target = process.env.ROVE_EMULATOR || '127.0.0.1:5555';
 const desktop=process.argv.includes('--desktop');
 const emulator=!desktop || process.argv.includes('--emulator');
 const service = desktop && !emulator && process.argv.includes('--service') ? settings() : null;
+const release = service && JSON.parse(readFileSync(resolve(root,'release.json'),'utf8')).tag;
 const configPath = resolve(root, '.rove/desktop.env');
 const localConfig = desktop && !service && existsSync(configPath)
   ? parseEnv(readFileSync(configPath, 'utf8')) : {};
@@ -47,7 +48,9 @@ if (emulator && hdc('fport','ls').includes(rule+' ')) throw new Error('Port forw
 process.umask(0o077);
 if (service && !sharedReady(service)) {
   console.log('Waiting for shared Codex at '+service.control);
+  const waiting = await serveDesktop(null,null,null,release);
   while (!sharedReady(service)) await sleep(5000);
+  await new Promise(done=>waiting.close(done));
 }
 // Never probe an existing listener with the new admin credential.
 const probe = createServer();
@@ -117,7 +120,7 @@ try {
     console.log('Push Kit: '+pushMode+' | requested category: '+(push.requested_category ?? 'unknown (update daemon)')+' | entitlement and delivery not verified');
   }
   if(desktop){
-    if (service) desktopControl = await serveDesktop(base, headers, publicOrigin);
+    if (service) desktopControl = await serveDesktop(base, headers, publicOrigin, release);
     const voice=await fetch(base+'/v1/voice',{headers,redirect:'error',signal:AbortSignal.timeout(3000)});
     if(voice.ok){
       const info=await voice.json();
