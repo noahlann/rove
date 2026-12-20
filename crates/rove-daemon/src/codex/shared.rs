@@ -1,6 +1,6 @@
 use super::projection::{bound, project_item};
 use super::{Actor, MAX_TASKS, RPC_TIMEOUT, live_epoch, write_native};
-use rove_core::workbench::{TaskView, Workspace};
+use rove_core::workbench::{Subagent, TaskView, Workspace};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::{sync::mpsc, time::timeout};
@@ -33,6 +33,40 @@ fn discovery_does_not_treat_an_incompatible_response_as_no_sessions() {
     );
     assert!(loaded_ids(&json!({"data":["first",{"id":"second"}]})).is_err());
     assert!(loaded_ids(&json!({"items":[]})).is_err());
+}
+
+pub(super) fn subagent(thread: &Value) -> Option<Subagent> {
+    let spawn = &thread["source"]["subAgent"]["thread_spawn"];
+    let parent = thread["parentThreadId"]
+        .as_str()
+        .or_else(|| spawn["parent_thread_id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 256 && Some(*id) != thread["id"].as_str())?;
+    let name = [
+        &thread["agentNickname"],
+        &spawn["agent_nickname"],
+        &thread["agentRole"],
+        &spawn["agent_role"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|name| !name.trim().is_empty())
+    .unwrap_or("子 Agent");
+    Some(Subagent {
+        parent_id: parent.to_owned(),
+        name: name.chars().take(64).collect(),
+    })
+}
+
+#[test]
+fn subagent_uses_only_native_parentage() {
+    let agent = subagent(&json!({"id":"child","source":{"subAgent":{"thread_spawn":{
+        "parent_thread_id":"root","agent_nickname":"Scout"
+    }}}}))
+    .unwrap();
+    assert_eq!(agent.parent_id, "root");
+    assert_eq!(agent.name, "Scout");
+    assert!(subagent(&json!({"id":"child","forkedFromId":"root"})).is_none());
+    assert!(subagent(&json!({"id":"child","parentThreadId":"child"})).is_none());
 }
 
 fn native_status(thread: &Value) -> &'static str {
@@ -114,7 +148,7 @@ impl Actor {
         .map_err(|_| "Native read timed out; existing work was left running".to_owned())?
     }
 
-    async fn loaded_threads(
+    pub(super) async fn loaded_threads(
         &mut self,
         native: &mut mpsc::Receiver<Result<Value, String>>,
     ) -> Result<HashSet<String>, String> {
@@ -202,7 +236,10 @@ impl Actor {
             * 1000;
         if let Some(task) = self.tasks.get_mut(&id) {
             task.title = title;
-            if !self.subscriptions.contains(&id) && let Some(model) = thread["model"].as_str() {
+            task.subagent = subagent(thread);
+            if !self.subscriptions.contains(&id)
+                && let Some(model) = thread["model"].as_str()
+            {
                 task.model = model.into();
             }
             task.workspace = workspace;
@@ -221,7 +258,10 @@ impl Actor {
                 if !self.pending.values().any(|pending| {
                     pending.task_id.as_deref() == Some(id.as_str()) && pending.kind == "message"
                 }) {
-                    task.status = native_status(thread).into();
+                    let status = native_status(thread);
+                    if !(status == "idle" && task.status == "failed") {
+                        task.status = status.into();
+                    }
                 }
                 if task.origin != "rove" {
                     task.origin = "existing".into();
@@ -249,6 +289,7 @@ impl Actor {
                 id.clone(),
                 TaskView {
                     id: id.clone(),
+                    subagent: subagent(thread),
                     history_generation: String::new(),
                     runtime_epoch: if loaded {
                         self.epoch.clone()
@@ -334,17 +375,30 @@ impl Actor {
             bound(task);
         }
         if loaded {
+            let cursor = self.tasks.get(id).map(|task| task.cursor);
             let turns = self
                 .call(
                     "thread/turns/list",
-                    json!({"threadId":id,"limit":1,"itemsView":"notLoaded"}),
+                    json!({"threadId":id,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"}),
                     native,
                 )
                 .await?;
             if let Some(turn) = turns["data"].as_array().and_then(|turns| turns.first()) {
-                if let Some(task) = self.tasks.get_mut(id) {
+                if let Some(task) = self
+                    .tasks
+                    .get_mut(id)
+                    .filter(|task| Some(task.cursor) == cursor)
+                {
                     if turn["status"] == "inProgress" {
                         task.turn_id = turn["id"].as_str().map(str::to_owned);
+                    } else if turn["status"] == "failed"
+                        && matches!(task.status.as_str(), "idle" | "failed")
+                    {
+                        task.turn_id = turn["id"].as_str().map(str::to_owned);
+                        task.status = "failed".into();
+                        if let Some(error) = super::projection::diagnostic(&turn["error"]) {
+                            task.error = Some(error);
+                        }
                     }
                 }
             }
@@ -377,14 +431,19 @@ impl Actor {
             task.collaboration_mode = result["collaborationMode"]["mode"]
                 .as_str()
                 .map(str::to_owned);
-            task.error = None;
+            if task.status != "failed" {
+                task.error = None;
+            }
             for turn in result["thread"]["turns"].as_array().into_iter().flatten() {
                 if turn["status"] == "inProgress" {
                     task.turn_id = turn["id"].as_str().map(str::to_owned);
                 }
                 for item in turn["items"].as_array().into_iter().flatten() {
                     if let Some(item) = project_item(item, turn["status"] != "inProgress") {
-                        self.image_refs.entry(id.to_owned()).or_default().observe(&item);
+                        self.image_refs
+                            .entry(id.to_owned())
+                            .or_default()
+                            .observe(&item);
                         task.items.push(item);
                     }
                 }
@@ -392,15 +451,32 @@ impl Actor {
             bound(task);
         }
         self.subscriptions.insert(id.into());
-        if self.tasks.get(id).is_some_and(|t| t.status=="running") {
-            let turns=self.call("thread/turns/list",json!({"threadId":id,"limit":1,"itemsView":"notLoaded"}),native).await;
-            if let Ok(turns)=turns && let Some(turn)=turns["data"].as_array().and_then(|rows|rows.first())
-                && turn["status"]=="inProgress" && let Some(turn)=turn["id"].as_str()
-                && let Some(task)=self.tasks.get_mut(id) && task.status=="running"
-                && task.turn_id.as_deref().is_none_or(|t|t==turn){
-                task.turn_id=Some(turn.to_owned());
-                if let Ok(page)=self.call("thread/items/list",json!({"threadId":id,"limit":24,"sortDirection":"desc"}),native).await{
-                    self.restore_questions(id,turn,&page).await?;
+        if self.tasks.get(id).is_some_and(|t| t.status == "running") {
+            let turns = self
+                .call(
+                    "thread/turns/list",
+                    json!({"threadId":id,"limit":1,"itemsView":"notLoaded"}),
+                    native,
+                )
+                .await;
+            if let Ok(turns) = turns
+                && let Some(turn) = turns["data"].as_array().and_then(|rows| rows.first())
+                && turn["status"] == "inProgress"
+                && let Some(turn) = turn["id"].as_str()
+                && let Some(task) = self.tasks.get_mut(id)
+                && task.status == "running"
+                && task.turn_id.as_deref().is_none_or(|t| t == turn)
+            {
+                task.turn_id = Some(turn.to_owned());
+                if let Ok(page) = self
+                    .call(
+                        "thread/items/list",
+                        json!({"threadId":id,"limit":24,"sortDirection":"desc"}),
+                        native,
+                    )
+                    .await
+                {
+                    self.restore_questions(id, turn, &page).await?;
                 }
             }
         }
@@ -438,7 +514,10 @@ impl Actor {
             self.prepare_native_item(id, &mut item).await;
             if let Some(item) = project_item(&item, entry["completedAtMs"].is_number()) {
                 if self.tasks.contains_key(id) {
-                    self.image_refs.entry(id.to_owned()).or_default().observe(&item);
+                    self.image_refs
+                        .entry(id.to_owned())
+                        .or_default()
+                        .observe(&item);
                 }
                 items.push(item);
             }
@@ -461,7 +540,8 @@ impl Actor {
         {
             return Err("History search input too long".into());
         }
-        let page = self.call("thread/list", json!({"limit":32,"cursor":cursor,"searchTerm":search,"sortKey":"updated_at","useStateDbOnly":true,"archived":archived}), native).await?;
+        let page = self.call("thread/list", json!({"limit":32,"cursor":cursor,"searchTerm":search,"sortKey":"updated_at","useStateDbOnly":true,"archived":archived,
+            "sourceKinds":["cli","vscode","appServer","subAgentThreadSpawn"]}), native).await?;
         let mut items = Vec::new();
         for thread in page["data"].as_array().into_iter().flatten() {
             let id = thread["id"].as_str().unwrap_or("");
@@ -471,7 +551,7 @@ impl Actor {
                 items
                     .push(serde_json::to_value(task.summary()).map_err(|error| error.to_string())?);
             } else {
-                items.push(json!({"id":id,"title":thread["name"].as_str().unwrap_or(thread["preview"].as_str().unwrap_or("Codex 会话")).chars().take(100).collect::<String>(),"workspace":{"name":std::path::Path::new(thread["cwd"].as_str().unwrap_or("")).file_name().and_then(|name|name.to_str()).unwrap_or("工作区"),"path":thread["cwd"],"id":thread["cwd"]},"status":if archived {"archived"}else{"offline"},"origin":"history","model":"","pending_count":0,"updated_at_ms":thread["updatedAt"].as_i64().unwrap_or(0)*1000,"runtime_epoch":""}));
+                items.push(json!({"id":id,"subagent":subagent(thread),"title":thread["name"].as_str().unwrap_or(thread["preview"].as_str().unwrap_or("Codex 会话")).chars().take(100).collect::<String>(),"workspace":{"name":std::path::Path::new(thread["cwd"].as_str().unwrap_or("")).file_name().and_then(|name|name.to_str()).unwrap_or("工作区"),"path":thread["cwd"],"id":thread["cwd"]},"status":if archived {"archived"}else{"offline"},"origin":"history","model":"","pending_count":0,"updated_at_ms":thread["updatedAt"].as_i64().unwrap_or(0)*1000,"runtime_epoch":""}));
             }
         }
         Ok(json!({"items":items,"next_cursor":page["nextCursor"]}))

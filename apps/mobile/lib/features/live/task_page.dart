@@ -14,6 +14,8 @@ import 'files_page.dart';
 import 'choices.dart';
 import 'reasoning.dart';
 import 'session_usage.dart';
+import 'slash_commands.dart';
+import 'terminal_page.dart';
 import 'request_sheet.dart';
 import 'transcript.dart';
 import 'transcript_scroll.dart';
@@ -27,12 +29,19 @@ class TaskPage extends StatefulWidget {
 }
 
 class Utf8DraftLimit extends TextInputFormatter {
-  const Utf8DraftLimit();
+  const Utf8DraftLimit(this.onOverflow);
+  final VoidCallback onOverflow;
   @override
   TextEditingValue formatEditUpdate(
     TextEditingValue oldValue,
     TextEditingValue newValue,
-  ) => utf8.encode(newValue.text).length <= 8192 ? newValue : oldValue;
+  ) {
+    if (newValue.text.length <= 8192 &&
+        utf8.encode(newValue.text).length <= 8192)
+      return newValue;
+    onOverflow();
+    return oldValue;
+  }
 }
 
 class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
@@ -50,6 +59,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _scheduleRead();
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _stopSpeech();
@@ -79,7 +89,13 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         (c.selected, c.task?['runtime_epoch'], c.task?['history_generation']) ==
             fence;
     _stopSpeech();
-    final choice = await voiceInput(context, c, talk: _talk, valid: valid);
+    final choice = await voiceInput(
+      context,
+      c,
+      talk: _talk,
+      valid: valid,
+      canSubmit: _parts.isEmpty && snapshot.text.isEmpty && !c.running,
+    );
     if (choice == null || !valid() || editor.text != snapshot.text) return;
     setState(() {
       _talk = choice.talk;
@@ -101,24 +117,58 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       return;
     }
     try {
-      final others =
-          _parts
-              .where((p) => p['type'] == 'text' && p['draft_id'] != _anchorPart)
-              .map((p) => field(p, 'text'))
-              .join() +
-          (editor == _prompt ? '' : _prompt.text);
-      editor.value = insertSpeech(
-        snapshot,
-        choice.text,
-        8192 - utf8.encode(others).length,
-      );
-      if (editor != _prompt) {
-        _parts.firstWhere((p) => p['draft_id'] == _anchorPart)['text'] =
-            editor.text;
-        _edited();
-      }
+      _insert(editor, snapshot, choice.text);
+      if (choice.submit && !c.running && _parts.isEmpty) await _send();
     } catch (e) {
       setState(() => _error = e.toString());
+    }
+  }
+
+  void _insert(
+    TextEditingController editor,
+    TextEditingValue snapshot,
+    String text,
+  ) {
+    final others =
+        _parts
+            .where((p) => p['type'] == 'text' && p['draft_id'] != _anchorPart)
+            .map((p) => field(p, 'text'))
+            .join() +
+        (editor == _prompt ? '' : _prompt.text);
+    if (text.length > 8192) throw StateError('每条消息最多 8 KiB 文字，草稿未修改');
+    editor.value = insertSpeech(
+      snapshot,
+      text,
+      8192 - utf8.encode(others).length,
+    );
+    if (editor != _prompt) {
+      _parts.firstWhere((p) => p['draft_id'] == _anchorPart)['text'] =
+          editor.text;
+      _edited();
+    }
+  }
+
+  void _overflow() => setState(() => _error = '每条消息最多 8 KiB 文字，草稿未修改');
+
+  Future<void> _paste() async {
+    final session = c.selected, part = _anchorPart;
+    final editor = _texts[part] ?? _prompt;
+    final snapshot = editor.value;
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      if (!mounted ||
+          session != c.selected ||
+          part != _anchorPart ||
+          editor != (_texts[part] ?? _prompt) ||
+          editor.value != snapshot ||
+          !c.control)
+        return;
+      if (text == null || text.isEmpty) throw StateError('剪贴板没有可粘贴的文字');
+      _insert(editor, snapshot, text);
+      if (editor == _prompt) _focus.requestFocus();
+      setState(() => _error = null);
+    } catch (e) {
+      if (mounted && session == c.selected) setState(() => _error = '粘贴失败：$e');
     }
   }
 
@@ -137,13 +187,22 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       final turn = c.task?['turn_id'] as String?;
       if (turn != null && turn != pending.previous) _replyTurn ??= turn;
     }
-    if (_replyTurn == null || c.notifications.isEmpty) return;
-    final notice = c.notifications.first;
-    if (notice['id'] == _lastNotice ||
-        notice['task_id'] != c.selected ||
-        notice['runtime_epoch'] != c.task?['runtime_epoch'] ||
-        notice['kind'] != 'completed')
+    if (_replyTurn == null) return;
+    if (_replyTurn != c.task?['turn_id'] ||
+        ['failed', 'interrupted'].contains(c.task?['status'])) {
+      _stopSpeech();
       return;
+    }
+    if (_speaker.active) return;
+    final notice = c.notifications
+        .where(
+          (n) =>
+              n['task_id'] == c.selected &&
+              n['runtime_epoch'] == c.task?['runtime_epoch'] &&
+              n['kind'] == 'completed',
+        )
+        .firstOrNull;
+    if (notice == null || notice['id'] == _lastNotice) return;
     _lastNotice = field(notice, 'id');
     unawaited(_readAnswer(_lastNotice!, _generation));
   }
@@ -170,20 +229,27 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           detail['turn_id'] != _replyTurn)
         return;
       final text = field(detail, 'answer', field(detail, 'summary')).trim();
-      if (text.isEmpty) return;
-      _replyTurn = null;
-      _awaiting = null;
+      if (text.isEmpty) {
+        _stopSpeech();
+        setState(() => _error = '本轮没有可朗读的最终答复');
+        return;
+      }
       unawaited(
         _speaker.speak(text, (error) {
           if (mounted && generation == _generation)
             setState(() {
+              _replyTurn = null;
+              _awaiting = null;
               if (error != null && error.isNotEmpty) _error = error;
             });
         }),
       );
       setState(() {});
     } catch (e) {
-      if (current()) setState(() => _error = '读取朗读内容失败：$e');
+      if (current()) {
+        _stopSpeech();
+        setState(() => _error = '读取朗读内容失败：$e');
+      }
     }
   }
 
@@ -235,6 +301,65 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
       ModalRoute.of(context)?.isCurrent == true;
 
+  bool _reading = false;
+  (String?, Object?, int)? _readThrough;
+  void _scheduleRead() {
+    if (_reading ||
+        !c.connected ||
+        !c.live ||
+        c.notifications.isEmpty ||
+        _error?.startsWith('标记已读失败') == true)
+      return;
+    _reading = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        if (!_viewingLatest() ||
+            !c.live ||
+            !c.connected ||
+            c.task?['runtime_epoch'] == null)
+          return;
+        final pending = c.notifications
+            .where(
+              (n) =>
+                  n['task_id'] == c.selected &&
+                  n['read_at_ms'] == null &&
+                  n['runtime_epoch'] == c.task?['runtime_epoch'] &&
+                  (c.viewingResult(n) ||
+                      n['kind'] == 'attention' &&
+                          (n['status'] != 'open' ||
+                              c.visibleRequests.isNotEmpty)),
+            )
+            .toList();
+        final through = c.notifications.firstOrNull?['created_at_ms'] as int?;
+        final results = pending.where((n) => n['status'] != 'open').toList();
+        final more =
+            c.unreadCount >
+            c.notifications.where((n) => n['read_at_ms'] == null).length;
+        if (through != null &&
+            (results.length > 1 ||
+                more &&
+                    _readThrough !=
+                        (c.selected, c.task?['runtime_epoch'], through))) {
+          _readThrough = (c.selected, c.task?['runtime_epoch'], through);
+          await c.markSessionResults(results, through);
+        }
+        for (final n in pending) {
+          if (!_viewingLatest() ||
+              !c.connected ||
+              !c.live ||
+              n['task_id'] != c.selected ||
+              n['runtime_epoch'] != c.task?['runtime_epoch'])
+            break;
+          if (n['read_at_ms'] == null) await c.markRead(n);
+        }
+      } catch (e) {
+        if (mounted) setState(() => _error = '标记已读失败：$e');
+      } finally {
+        _reading = false;
+      }
+    });
+  }
+
   void _edited() {
     _edit++;
     _saveDraft();
@@ -259,6 +384,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     if (!mounted) return;
     if (_draftTask != c.selected) {
       _stopSpeech();
+      _error = _anchorPart = null;
       _talk = false;
       _newOutput = false;
       _scroll.following = true;
@@ -291,7 +417,10 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     if (_scroll.following != near)
       setState(() {
         _scroll.following = near;
-        if (near) _newOutput = false;
+        if (near) {
+          _newOutput = false;
+          _scheduleRead();
+        }
       });
   }
 
@@ -337,13 +466,28 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   }
 
   Future<void> _send() async {
+    if ([
+      _prompt,
+      ..._parts
+          .map((part) => _texts[part['draft_id']])
+          .whereType<TextEditingController>(),
+    ].any(
+      (editor) =>
+          editor.value.composing.isValid && !editor.value.composing.isCollapsed,
+    )) {
+      setState(() => _error = '请先确认输入法候选词');
+      return;
+    }
     final text = _prompt.text.trim();
     if (text.startsWith('/') && c.live && c.connected && c.control) {
-      if (_commands.containsKey(text.toLowerCase()))
-        return _shortcut(text.toLowerCase());
-      if (text.startsWith('/goal ') && _commands.containsKey('/goal'))
-        return _goal(text.substring(6).trim());
-      if (RegExp(r'^/[a-zA-Z_-]*($|\s)').hasMatch(text)) {
+      final match = RegExp(
+        r'^(/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$',
+      ).firstMatch(text);
+      final name = match?.group(1)?.toLowerCase();
+      final argument = match?.group(2)?.trim();
+      if (name != null && _commands.containsKey(name))
+        return _shortcut(name, argument: argument);
+      if (RegExp(r'^/[^\s]*').hasMatch(text)) {
         setState(() => _error = '未识别的快捷指令');
         return;
       }
@@ -415,6 +559,18 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           },
         },
       );
+      if (receipt['status'] != 'native_accepted') {
+        if (mounted && session == c.selected) {
+          setState(
+            () => _error = field(
+              receipt,
+              'message',
+              c.operationStatus ?? '发送结果待确认',
+            ),
+          );
+        }
+        return;
+      }
       if (mounted &&
           _talk &&
           session == c.selected &&
@@ -426,6 +582,11 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       }
       if (mounted && session == c.selected && revision == _edit) {
         _parts.clear();
+        _anchorPart = null;
+        for (final text in _texts.values) {
+          text.dispose();
+        }
+        _texts.clear();
         _prompt.clear();
         c.drafts.remove(_draftTask);
         setState(() => _error = null);
@@ -613,7 +774,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _manage(String operation) async {
+  Future<void> _manage(String operation, {String? initialText}) async {
     final task = c.task!;
     final scope = (
       c.selected,
@@ -621,7 +782,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       task['history_generation'],
     );
     final text = TextEditingController(
-      text: operation == 'rename' ? field(task, 'title') : '',
+      text: operation == 'rename' ? initialText ?? field(task, 'title') : '',
     );
     final yes = await showDialog<bool>(
       context: context,
@@ -633,6 +794,8 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                 'fork': '创建独立分支',
                 'compact': '压缩上下文？',
                 'unarchive': '取消归档',
+                'delete': '删除会话',
+                'review': '审查代码改动',
               }[operation] ??
               operation,
         ),
@@ -643,6 +806,10 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                     ? 'Codex 将总结较早的对话，为后续消息腾出上下文空间。不会删除聊天记录。'
                     : operation == 'fork'
                     ? '会新建具有独立原生 ID 的分支会话。'
+                    : operation == 'delete'
+                    ? '会永久删除此会话及其子会话，且无法恢复。'
+                    : operation == 'review'
+                    ? '会把当前未提交改动交给原生 Codex 做一次代码审查。'
                     : '操作目标：${task['title']}',
               ),
         actions: [
@@ -677,7 +844,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         'manage/$operation',
         data: operation == 'rename' ? {'text': value} : {},
       );
-      if (operation == 'archive' && mounted) {
+      if (const {'archive', 'delete'}.contains(operation) && mounted) {
         Navigator.pop(context);
       } else if (operation == 'fork') {
         await c.select(field(receipt, 'task_id'));
@@ -955,14 +1122,19 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   }
 
   String _modelLabel(Json task) {
-    final model = field(task, 'model');
-    final tier = task['service_tier'];
+    final model = _model ?? field(task, 'model');
+    final selected = catalogModel(objects(c.catalog['models']), model);
+    final changed = model != field(task, 'model');
+    final tier = changed ? (selected?['default_tier']) : task['service_tier'];
+    final effort =
+        _effort ??
+        (changed ? null : task['effort']) ??
+        selected?['default_effort'];
     return [
+      if ((_mode ?? task['collaboration_mode']) == 'plan') '规划',
       model.isEmpty ? '默认模型' : model,
-      if (field(task, 'effort').isNotEmpty) field(task, 'effort'),
-      if (tier != null &&
-          fastEnabled(catalogModel(objects(c.catalog['models']), model), tier))
-        'Fast',
+      if (effort != null) effort,
+      if (_fast ?? fastEnabled(selected, tier)) 'Fast',
     ].join(' · ');
   }
 
@@ -1157,35 +1329,108 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     '/copy': '复制会话 ID',
     if (c.capability('archive')) '/archive': '归档会话',
     '/help': '全部指令',
+    ...codexCommands,
   };
 
   Future<void> _commandMenu() async {
     final taskId = c.selected;
-    final command = await pickOption(context, '快捷指令', [
-      for (final entry in _commands.entries)
-        if (entry.key != '/help')
-          option(
-            entry.key,
-            '${entry.key}   ${entry.value}',
-            icon: Icons.chevron_right_rounded,
-          ),
-    ]);
+    final command = await slashPalette(context, direct: _commands);
     if (mounted && command != null && taskId == c.selected) {
       await _shortcut(command, keepDraft: true);
     }
   }
 
-  Future<void> _shortcut(String name, {bool keepDraft = false}) async {
+  Future<void> _shortcut(
+    String name, {
+    bool keepDraft = false,
+    String? argument,
+  }) async {
     final task = c.task;
+    final nativeName = name.startsWith('/native:')
+        ? name.substring('/native:'.length)
+        : null;
+    if (nativeName != null) {
+      if (codexCommands.containsKey(nativeName))
+        return _nativeSlash(nativeName, argument);
+      return;
+    }
     if (task == null ||
         !_commands.containsKey(name) ||
         _uploading ||
         c.sending ||
-        !c.live ||
+        (!c.live && !const {'/resume', '/unarchive'}.contains(name)) ||
         !c.control ||
         !c.connected)
       return;
-    const management = {'/compact', '/rename', '/fork', '/archive'};
+    const management = {
+      '/compact',
+      '/rename',
+      '/fork',
+      '/archive',
+      '/delete',
+      '/review',
+    };
+    if (name == '/clean') name = '/stop';
+    const local = {
+      '/compact',
+      '/goal',
+      '/model',
+      '/usage',
+      '/mode',
+      '/plan',
+      '/default',
+      '/files',
+      '/timeline',
+      '/rename',
+      '/fork',
+      '/archive',
+      '/delete',
+      '/review',
+      '/stop',
+      '/agents',
+      '/subagents',
+      '/resume',
+      '/unarchive',
+      '/voice',
+      '/copy',
+      '/help',
+      '/status',
+      '/fast',
+      '/clear',
+      '/new',
+    };
+    if (!local.contains(name)) return _nativeSlash(name, argument);
+    if (const {'/clear', '/new'}.contains(name)) return _freshSession(argument);
+    if (name == '/review') return _manage('review');
+    if (name == '/stop') {
+      final turn = field(task, 'turn_id');
+      if (c.running && turn.isNotEmpty)
+        return _action('interrupt', data: {'turn_id': turn});
+      return _nativeSlash(name, argument);
+    }
+    if (name == '/voice') return _voice();
+    if (const {'/agents', '/subagents'}.contains(name)) return _agents(task);
+    if (name == '/resume') {
+      if (field(task, 'status') == 'offline' && c.capability('cold_resume'))
+        return _action('resume');
+      return _nativeSlash(name, argument);
+    }
+    if (name == '/unarchive') return _manage('unarchive');
+    if (name == '/status') {
+      return showSessionUsage(
+        context,
+        c,
+        model: _modelLabel(task),
+        status: statusLabel(field(task, 'status')),
+      );
+    }
+    if (name == '/fast') {
+      final selected = catalogModel(
+        objects(c.catalog['models']),
+        _model ?? field(task, 'model'),
+      );
+      return _settings({'fast': !fastEnabled(selected, task['service_tier'])});
+    }
     if (management.contains(name) && (c.running || c.requests.isNotEmpty)) {
       setState(() => _error = '请等本轮结束并处理待办后再使用 $name');
       return;
@@ -1193,10 +1438,15 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     if (_error != null) setState(() => _error = null);
     if (!keepDraft) _prompt.clear();
     _focus.unfocus();
-    if (management.contains(name)) return _manage(name.substring(1));
+    if (management.contains(name)) {
+      return _manage(
+        name.substring(1),
+        initialText: name == '/rename' ? argument : null,
+      );
+    }
     switch (name) {
       case '/usage':
-        return SessionUsage.show(context, c);
+        return showSessionUsage(context, c);
       case '/copy':
         return Clipboard.setData(ClipboardData(text: field(task, 'id')));
       case '/mode':
@@ -1204,9 +1454,17 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       case '/help':
         return _commandMenu();
       case '/model':
+        if (argument != null && argument.isNotEmpty) {
+          final model = catalogModel(objects(c.catalog['models']), argument);
+          if (model == null) {
+            if (mounted) setState(() => _error = '未找到模型：$argument');
+            return;
+          }
+          return _settings({'model': argument});
+        }
         return _modelSettings(task);
       case '/goal':
-        return _goal();
+        return _goal(argument);
       case '/files':
         await Navigator.push(
           context,
@@ -1218,6 +1476,77 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       case '/plan':
       case '/default':
         return _settings({'collaboration_mode': name.substring(1)});
+    }
+  }
+
+  Future<void> _freshSession([String? title]) async {
+    final task = c.task;
+    final workspace = (task?['workspace'] as Map?)?.cast<String, dynamic>();
+    final path = field(workspace ?? const {}, 'path');
+    if (path.isEmpty || c.sending || !c.control || !c.connected) return;
+    try {
+      final receipt = await c.command(
+        'fresh',
+        data: {'workspace_id': 'dir:$path'},
+      );
+      await c.refresh();
+      if (mounted && field(receipt, 'task_id').isNotEmpty) {
+        await c.select(field(receipt, 'task_id'));
+        final name = title?.trim();
+        if (name != null && name.isNotEmpty && c.task != null) {
+          await c.command('manage/rename', data: {'text': name});
+        }
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '新建会话失败：$e');
+    }
+  }
+
+  Future<void> _nativeSlash(String name, [String? argument]) async {
+    final task = c.task;
+    final workspace = (task?['workspace'] as Map?)?.cast<String, dynamic>();
+    if (task == null ||
+        !c.capability('native_slash') ||
+        !c.control ||
+        c.running ||
+        field(task, 'runtime_epoch').isEmpty ||
+        field(task, 'history_generation').isEmpty ||
+        field(workspace ?? const {}, 'path').isEmpty) {
+      if (mounted) {
+        setState(() => _error = '当前会话不能调用原生指令，请打开终端查看支持情况');
+      }
+      return;
+    }
+    try {
+      final receipt = await c.command(
+        'shared_tui',
+        data: {
+          'workspace_id': 'dir:${field(workspace!, 'path')}',
+          'profile': 'codex',
+          'name': 'Rove Codex',
+          'native_action': 'shared_tui',
+          'session_id': c.selected,
+          'runtime_epoch': task['runtime_epoch'],
+          'history_generation': task['history_generation'],
+        },
+      );
+      if (!mounted || field(receipt, 'id').isEmpty) return;
+      final command = [
+        name,
+        if (argument?.trim().isNotEmpty == true) argument!.trim(),
+      ].join(' ');
+      await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => TerminalPage(
+            controller: c,
+            initialPane: field(receipt, 'id'),
+            initialCommand: command,
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) setState(() => _error = '打开原生指令失败：$e');
     }
   }
 
@@ -1262,6 +1591,44 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     },
   );
 
+  Future<void> _switchSession(String id) async {
+    if (id == c.selected || c.sending || _uploading) return;
+    _saveDraft();
+    _focus.unfocus();
+    _scroll.following = true;
+    _stopSpeech();
+    try {
+      await c.select(id);
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    }
+  }
+
+  Future<void> _agents(Json task) async {
+    final parentId = (task['subagent'] as Map?)?['parent_id'];
+    final parent = c.tasks.where((row) => row['id'] == parentId).firstOrNull;
+    final target = await pickOption(context, 'Agent 层级', [
+      if (parentId is String)
+        option(
+          parentId,
+          '父会话',
+          detail: parent == null ? parentId : sessionTitle(parent),
+          icon: Icons.subdirectory_arrow_left_rounded,
+        ),
+      for (final child in c.tasks)
+        if ((child['subagent'] as Map?)?['parent_id'] == task['id'])
+          option(
+            field(child, 'id'),
+            '子 Agent · ${child['subagent']['name']}',
+            detail:
+                '${statusLabel(field(child, 'status'))} · ${sessionTitle(child)}',
+            icon: Icons.subdirectory_arrow_right_rounded,
+          ),
+    ]);
+    if (mounted && target != null && c.selected == task['id'])
+      await _switchSession(target);
+  }
+
   Future<void> _actions(Json task) async {
     final editable =
         c.control &&
@@ -1270,10 +1637,16 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         !c.running &&
         c.requests.isEmpty;
     final options = [
+      option('usage', 'Token 用量', icon: Icons.data_usage_rounded),
       if (c.capability('revert'))
         option('timeline', '时间线与回退', icon: Icons.history_rounded),
       if (c.capability('goals') && c.control && c.connected && c.live)
-        option('goal', '会话目标', icon: Icons.outlined_flag_rounded),
+        option(
+          'goal',
+          '会话目标',
+          detail: task['goal']?['objective'] as String?,
+          icon: Icons.outlined_flag_rounded,
+        ),
       if (editable) ...[
         if (c.capability('compact') && c.live)
           option('compact', '压缩上下文', icon: Icons.compress_rounded),
@@ -1299,6 +1672,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       await Clipboard.setData(ClipboardData(text: field(task, 'id')));
       return;
     }
+    if (value == 'usage') return showSessionUsage(context, c);
     if (value == 'timeline') return _timeline();
     if (value == 'goal') return _goal();
     if (!c.running &&
@@ -1340,7 +1714,8 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       controller: _prompt,
       focusNode: _focus,
       enabled: c.control,
-      inputFormatters: const [Utf8DraftLimit()],
+      inputFormatters: [Utf8DraftLimit(_overflow)],
+      enableInteractiveSelection: true,
       onTap: () => _anchorPart = null,
       keyboardType: TextInputType.multiline,
       textInputAction: TextInputAction.newline,
@@ -1368,22 +1743,47 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _tools(
-    Json task,
-    bool canSend,
-  ) => ValueListenableBuilder<TextEditingValue>(
-    valueListenable: _prompt,
-    builder: (context, value, _) {
-      final filled = value.text.trim().isNotEmpty || _parts.isNotEmpty;
-      final voice = !kIsWeb && canSend && !_talk;
-      final showMic = voice && !filled;
-      return Row(
-        children: [
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
+  Future<void> _moreInput(bool canSend, Json task, bool showMode) async {
+    final choice = await pickOption(context, '添加与工具', [
+      if (canSend) option('image', '选择图片', icon: Icons.photo_library_outlined),
+      if (canSend) option('file', '选择文件', icon: Icons.attach_file_rounded),
+      if (showMode) option('mode', '会话模式', icon: Icons.alt_route_rounded),
+      option('shortcuts', '快捷指令', icon: Icons.terminal_rounded),
+    ]);
+    if (!mounted || task['id'] != c.selected) return;
+    switch (choice) {
+      case 'image':
+        await _attach(photosOnly: true);
+      case 'file':
+        await _attach();
+      case 'mode':
+        await _chooseMode(task);
+      case 'shortcuts':
+        await _commandMenu();
+    }
+  }
+
+  Widget _tools(Json task, bool canSend) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _prompt,
+        builder: (context, value, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            final filled = value.text.trim().isNotEmpty || _parts.isNotEmpty;
+            final voice = !kIsWeb && canSend && !_talk;
+            final showMic = voice && !filled;
+            final wide = constraints.maxWidth >= 560;
+            final compact =
+                constraints.maxWidth < (voice && filled ? 365 : 320);
+            final plan = c.capability('plan_mode') && c.control;
+            return Row(
+              children: [
+                if (c.control && !wide)
+                  IconButton(
+                    tooltip: '添加与工具',
+                    onPressed: () => _moreInput(canSend, task, plan && compact),
+                    icon: const Icon(Icons.add_rounded),
+                  ),
+                if (wide && c.control) ...[
                   IconButton(
                     tooltip: '选择图片',
                     onPressed: canSend ? () => _attach(photosOnly: true) : null,
@@ -1394,55 +1794,93 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                     onPressed: canSend ? () => _attach() : null,
                     icon: const Icon(Icons.attach_file_rounded),
                   ),
-                  if (c.control)
-                    IconButton(
-                      tooltip: '快捷指令',
-                      onPressed: c.sending || _uploading || !c.connected
-                          ? null
-                          : _commandMenu,
-                      icon: const Icon(Icons.terminal_rounded),
-                    ),
-                  if (c.capability('plan_mode') && c.control)
-                    _modeControl(task),
+                  IconButton(
+                    tooltip: '快捷指令',
+                    onPressed: c.sending || _uploading || !c.connected
+                        ? null
+                        : _commandMenu,
+                    icon: const Icon(Icons.terminal_rounded),
+                  ),
                 ],
-              ),
-            ),
-          ),
-          if (voice && filled)
-            IconButton(
-              tooltip: '语音输入',
-              onPressed: _voice,
-              icon: const Icon(Icons.mic_none_rounded),
-            ),
-          IconButton.filled(
-            tooltip: showMic ? '语音输入' : '发送',
-            onPressed: showMic
-                ? _voice
-                : canSend && filled
-                ? _send
-                : null,
-            icon: AnimatedSwitcher(
-              duration: _motion,
-              switchInCurve: Curves.easeOutCubic,
-              transitionBuilder: (child, animation) => FadeTransition(
-                opacity: animation,
-                child: ScaleTransition(scale: animation, child: child),
-              ),
-              child: c.sending
-                  ? const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Icon(
-                      showMic ? Icons.mic_rounded : Icons.arrow_upward_rounded,
-                      key: ValueKey(showMic),
+                if (c.control)
+                  IconButton(
+                    tooltip: '粘贴',
+                    onPressed: _paste,
+                    icon: const Icon(Icons.content_paste_rounded, size: 20),
+                  ),
+                Expanded(
+                  child: Tooltip(
+                    message: '模型与推理设置',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: c.control && !c.sending
+                          ? () => _modelSettings(task)
+                          : null,
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        alignment: Alignment.centerLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _modelLabel(task),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(fontSize: 13, letterSpacing: 0),
+                              ),
+                            ),
+                            if (c.control)
+                              const Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                size: 16,
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
-            ),
-          ),
-        ],
+                  ),
+                ),
+                if (plan && !compact) _modeControl(task),
+                if (voice && filled)
+                  IconButton(
+                    tooltip: '语音输入',
+                    onPressed: _voice,
+                    icon: const Icon(Icons.mic_none_rounded),
+                  ),
+                IconButton.filled(
+                  tooltip: showMic ? '语音输入' : '发送',
+                  onPressed: showMic
+                      ? _voice
+                      : canSend && filled
+                      ? _send
+                      : null,
+                  icon: AnimatedSwitcher(
+                    duration: _motion,
+                    switchInCurve: Curves.easeOutCubic,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: ScaleTransition(scale: animation, child: child),
+                    ),
+                    child: c.sending
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            showMic
+                                ? Icons.mic_rounded
+                                : Icons.arrow_upward_rounded,
+                            key: ValueKey(showMic),
+                          ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
       );
-    },
-  );
 
   Widget _composer(Json task, bool canSend) {
     final scheme = Theme.of(context).colorScheme;
@@ -1496,7 +1934,13 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               icon: const Icon(Icons.mic_outlined),
                             ),
                             Expanded(
-                              child: Text(_speaker.active ? '正在朗读' : '对话朗读'),
+                              child: Text(
+                                _speaker.active
+                                    ? '正在朗读'
+                                    : _awaiting != null
+                                    ? '等待本轮答复'
+                                    : '对话朗读',
+                              ),
                             ),
                             IconButton(
                               tooltip: '退出语音对话',
@@ -1507,15 +1951,6 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               icon: const Icon(Icons.close),
                             ),
                           ],
-                        ),
-                      if (task['goal'] != null)
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Goal · ${(task['goal'] as Map)['status']} · ${(task['goal'] as Map)['objective']}',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
                         ),
                       if (_parts.isNotEmpty)
                         ConstrainedBox(
@@ -1533,7 +1968,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                                 );
                                 return TextField(
                                   controller: text,
-                                  inputFormatters: const [Utf8DraftLimit()],
+                                  inputFormatters: [Utf8DraftLimit(_overflow)],
                                   onTap: () => _anchorPart = id,
                                   maxLines: null,
                                   onChanged: (value) {
@@ -1585,25 +2020,6 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                             ),
                           ],
                         ),
-                      if (_mode != null ||
-                          _model != null ||
-                          _effort != null ||
-                          _fast != null)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-                          child: Text(
-                            [
-                              if (c.running) '下一回合',
-                              if (_mode != null) _mode == 'plan' ? '规划' : '执行',
-                              if (_model != null) _model!,
-                              if (_effort != null) _effort!,
-                              if (_fast != null) _fast! ? 'Fast 开启' : 'Fast 关闭',
-                            ].join(' · '),
-                            style: Theme.of(context).textTheme.bodySmall,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
                       if (c.control)
                         AnimatedSize(
                           duration: _motion,
@@ -1629,68 +2045,165 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _sessionSidebar() => Container(
-    width: 260,
-    margin: const EdgeInsets.fromLTRB(16, 0, 0, 16),
-    decoration: BoxDecoration(
-      color: Theme.of(context).colorScheme.surface,
-      borderRadius: BorderRadius.circular(20),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(20),
-          child: Text('最近会话', style: Theme.of(context).textTheme.titleMedium),
-        ),
-        Expanded(
-          child: ListView.builder(
-            itemCount: c.tasks.length,
-            itemBuilder: (context, index) {
-              final row = c.tasks[index], selected = row['id'] == c.selected;
-              return Padding(
-                key: ValueKey(row['id']),
-                padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
-                child: ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  selected: selected,
-                  selectedTileColor: Theme.of(
-                    context,
-                  ).colorScheme.secondaryContainer,
-                  title: Text(
-                    field(row, 'title', '原生会话'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    statusLabel(field(row, 'status')),
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  onTap: selected || c.sending || _uploading
-                      ? null
-                      : () async {
-                          _saveDraft();
-                          _focus.unfocus();
-                          _scroll.following = true;
-                          try {
-                            await c.select(field(row, 'id'));
-                          } catch (e) {
-                            if (mounted) setState(() => _error = e.toString());
-                          }
-                        },
-                ),
-              );
-            },
+  Widget _diagnostic(String message) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+      padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: colors.errorContainer,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: SelectableText(
+              message,
+              maxLines: 3,
+              style: TextStyle(color: colors.onErrorContainer),
+            ),
           ),
+          IconButton(
+            tooltip: '复制错误',
+            icon: const Icon(Icons.copy_outlined, size: 18),
+            onPressed: () => Clipboard.setData(ClipboardData(text: message)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _activity(Json task) {
+    final last = c.items[c.itemIds.lastOrNull];
+    Widget phase(Json? item) {
+      final active =
+          item != null &&
+          const {'running', 'starting', 'inProgress'}.contains(item['status']);
+      final label = task['status'] == 'starting'
+          ? '正在启动'
+          : active && item['kind'] == 'command'
+          ? ['执行中', commandSummary(item)].where((s) => s.isNotEmpty).join(' · ')
+          : active && item['kind'] == 'file'
+          ? '正在修改文件'
+          : active && item['kind'] == 'tool'
+          ? '正在调用工具'
+          : active && const {'assistant', 'plan'}.contains(item['kind'])
+          ? '正在回复'
+          : '思考中';
+      return Semantics(
+        liveRegion: true,
+        child: Text(
+          label,
+          style: Theme.of(context).textTheme.labelLarge,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
-      ],
-    ),
-  );
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 12, 0),
+      child: Row(
+        children: [
+          Icon(
+            Icons.equalizer_rounded,
+            size: 18,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: last == null
+                ? phase(null)
+                : ValueListenableBuilder<Json>(
+                    valueListenable: last,
+                    builder: (_, item, _) => phase(item),
+                  ),
+          ),
+          if (c.control)
+            IconButton(
+              tooltip: '停止本轮',
+              onPressed: c.sending
+                  ? null
+                  : () => _action(
+                      'interrupt',
+                      data: {'turn_id': task['turn_id']},
+                    ),
+              icon: const Icon(Icons.stop_circle_outlined),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sessionSidebar() {
+    final rows = sessionTree([
+      for (final task in c.tasks) (owner: c, data: task),
+    ]);
+    return Container(
+      width: 260,
+      margin: const EdgeInsets.fromLTRB(16, 0, 0, 16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Text('最近会话', style: Theme.of(context).textTheme.titleMedium),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: rows.length,
+              itemBuilder: (context, index) {
+                final row = rows[index].data,
+                    selected = row['id'] == c.selected;
+                return Padding(
+                  key: ValueKey(row['id']),
+                  padding: EdgeInsets.fromLTRB(
+                    8 + rows[index].depth.clamp(0, 4) * 14.0,
+                    0,
+                    8,
+                    4,
+                  ),
+                  child: ListTile(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    selected: selected,
+                    selectedTileColor: Theme.of(
+                      context,
+                    ).colorScheme.secondaryContainer,
+                    title: Text(
+                      field(row, 'title', '原生会话'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      [
+                        if (row['subagent'] != null) row['subagent']['name'],
+                        statusLabel(field(row, 'status')),
+                      ].join(' · '),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    onTap: selected || c.sending || _uploading
+                        ? null
+                        : () => _switchSession(field(row, 'id')),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    if (ModalRoute.isCurrentOf(context) == true && _scroll.following)
+      _scheduleRead();
     final task = c.task,
         ready = task != null,
         canSend =
@@ -1703,11 +2216,13 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
             (!c.running || c.capability('steer'));
     final progress = c.transientStatus;
     final problem = _error ?? c.error ?? (progress ? null : c.operationStatus);
-    final subtitle = !c.connected
-        ? (c.error ?? '连接中断')
-        : progress
-        ? c.operationStatus
-        : '已同步';
+    final subtitle = [
+      if (!c.connected) c.error ?? '连接中断' else if (progress) c.operationStatus,
+      if (widget.machineName != null) widget.machineName,
+      if (task?['subagent'] != null) '子 Agent · ${task!['subagent']['name']}',
+      if (task?['workspace']?['name'] != task?['title'])
+        task?['workspace']?['name'],
+    ].whereType<String>().where((s) => s.isNotEmpty).join(' · ');
     return PopScope(
       canPop: !_uploading && !c.sending,
       child: Scaffold(
@@ -1725,45 +2240,27 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              if (task != null)
-                ListenableBuilder(
-                  listenable: _focus,
-                  builder: (context, child) =>
-                      _focus.hasFocus &&
-                          !c.running &&
-                          c.control &&
-                          !progress &&
-                          c.connected
-                      ? Tooltip(
-                          message: '模型与推理设置',
-                          child: InkWell(
-                            onTap: () => _modelSettings(task),
-                            child: Text(
-                              _modelLabel(task),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ),
-                        )
-                      : child!,
-                  child: Tooltip(
-                    message: subtitle ?? '',
-                    child: Text(
-                      [
-                        if (widget.machineName != null) widget.machineName!,
-                        (task['workspace'] as Map?)?['name'] ?? '',
-                        subtitle,
-                      ].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
+              if (subtitle.isNotEmpty)
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
                 ),
             ],
           ),
           actions: [
+            if (ready &&
+                (task['subagent'] != null ||
+                    c.tasks.any(
+                      (row) =>
+                          (row['subagent'] as Map?)?['parent_id'] == task['id'],
+                    )))
+              IconButton(
+                tooltip: 'Agent 层级',
+                onPressed: c.sending || _uploading ? null : () => _agents(task),
+                icon: const Icon(Icons.account_tree_outlined),
+              ),
             if (ready)
               ListenableBuilder(
                 listenable: _focus,
@@ -1818,90 +2315,27 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                           ],
                         ),
                       ),
-                    if (task != null)
-                      ListenableBuilder(
-                        listenable: _focus,
-                        builder: (context, child) => AnimatedSize(
-                          duration: _motion,
-                          alignment: Alignment.topCenter,
-                          curve: Curves.easeOutCubic,
-                          child: _focus.hasFocus && !c.running
-                              ? const SizedBox(width: double.infinity)
-                              : child,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Tooltip(
-                                  message: '模型与推理设置',
-                                  child: InkWell(
-                                    borderRadius: BorderRadius.circular(12),
-                                    onTap: c.control
-                                        ? () => _modelSettings(task)
-                                        : null,
-                                    child: ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        minHeight: 48,
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          const SizedBox(width: 4),
-                                          Flexible(
-                                            child: Text(
-                                              _modelLabel(task),
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .labelLarge
-                                                  ?.copyWith(
-                                                    fontSize: 13,
-                                                    letterSpacing: 0,
-                                                  ),
-                                            ),
-                                          ),
-                                          if (c.control)
-                                            const Icon(
-                                              Icons.keyboard_arrow_down_rounded,
-                                              size: 18,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                    if (task != null && !c.live)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _modelLabel(task),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                               ),
-                              SessionUsage(c),
-                              RoveStatus(
-                                statusLabel(field(task, 'status')),
-                                active: c.running,
-                              ),
-                              if (c.running)
-                                IconButton(
-                                  tooltip: '停止本轮',
-                                  onPressed:
-                                      c.control && c.connected && !c.sending
-                                      ? () => _action(
-                                          'interrupt',
-                                          data: {'turn_id': task['turn_id']},
-                                        )
-                                      : null,
-                                  icon: const Icon(Icons.stop_circle_outlined),
-                                ),
-                            ],
-                          ),
+                            ),
+                            RoveStatus(
+                              statusLabel(field(task, 'status')),
+                              active: false,
+                            ),
+                          ],
                         ),
                       ),
                     if (problem != null && (c.connected || problem != c.error))
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 4,
-                        ),
-                        child: SelectableText(problem),
-                      ),
+                      _diagnostic(problem),
                     Expanded(
                       child: !ready
                           ? const Center(child: CircularProgressIndicator())
@@ -1943,6 +2377,24 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               ),
                             ),
                     ),
+                    if (task != null &&
+                        (field(task, 'error').isNotEmpty ||
+                            task['status'] == 'failed'))
+                      _diagnostic(
+                        [
+                          if (task['status'] == 'failed') '本轮失败',
+                          if (field(task, 'error').trim().isNotEmpty)
+                            field(task, 'error')
+                          else
+                            '原生端未提供失败原因，请查看电脑端日志',
+                        ].join(' · '),
+                      ),
+                    if (task != null &&
+                        c.live &&
+                        c.connected &&
+                        c.running &&
+                        c.requests.isEmpty)
+                      _activity(task),
                     RequestBar(c),
                     if (ready &&
                         task['status'] == 'offline' &&

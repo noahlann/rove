@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/controller.dart';
 import 'choices.dart';
+import 'directory_picker.dart';
 import 'reasoning.dart';
 
 class NewSessionSheet extends StatefulWidget {
@@ -17,8 +18,7 @@ class NewSessionSheet extends StatefulWidget {
 
 class _NewSessionSheetState extends State<NewSessionSheet> {
   RoveController get c => widget.controller;
-  late List<Json> roots = objects(c.workbench['workspaces']);
-  late Json workspace = roots.first;
+  late Json workspace = initialDirectory(c);
   final providers = {'codex': 'Codex'};
   String agent = 'codex', model = '';
   String? effort;
@@ -50,153 +50,8 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
   }
 
   Future<void> _choosePath() async {
-    final choice = await pickOption(context, '工作区', [
-      for (final w in roots)
-        option(
-          field(w, 'id'),
-          field(w, 'name'),
-          detail: field(w, 'path'),
-          icon: Icons.folder_outlined,
-        ),
-      option('custom', '指定目录', icon: Icons.create_new_folder_outlined),
-      option('refresh', '刷新电脑目录', icon: Icons.refresh_rounded),
-    ], selected: field(workspace, 'id'));
-    if (!mounted || choice == null) return;
-    if (choice == 'refresh') {
-      try {
-        await c.refresh();
-        if (mounted)
-          setState(() {
-            roots = objects(c.workbench['workspaces']);
-            workspace = roots.last;
-            error = null;
-          });
-      } catch (e) {
-        if (mounted) setState(() => error = e.toString());
-      }
-      return;
-    }
-    if (choice != 'custom') {
-      setState(() => workspace = roots.firstWhere((w) => w['id'] == choice));
-      return;
-    }
-    final admin = c.identity['admin'] == true;
-    var path = field(workspace, 'path');
-    String? message;
-    bool saving = false;
-    final result = await showModalBottomSheet<Json>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (sheet) => StatefulBuilder(
-        builder: (ctx, redraw) => SafeArea(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(
-              20,
-              0,
-              20,
-              MediaQuery.viewInsetsOf(ctx).bottom + 20,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  admin ? '添加工作区' : '指定工作目录',
-                  style: Theme.of(ctx).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 16),
-                TextFormField(
-                  initialValue: path,
-                  enabled: !saving,
-                  autocorrect: false,
-                  autofocus: true,
-                  onChanged: (v) => path = v.trim(),
-                  decoration: const InputDecoration(labelText: '电脑上的绝对路径'),
-                ),
-                if (message != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: Text(
-                      message!,
-                      style: TextStyle(color: Theme.of(ctx).colorScheme.error),
-                    ),
-                  ),
-                const SizedBox(height: 18),
-                FilledButton(
-                  onPressed: saving
-                      ? null
-                      : () async {
-                          if (!path.startsWith('/') ||
-                              path.split('/').contains('..')) {
-                            redraw(() => message = '请输入不含 .. 的 WSL 绝对路径');
-                            return;
-                          }
-                          path = path.replaceAll(RegExp('/+'), '/');
-                          if (path.length > 1 && path.endsWith('/'))
-                            path = path.substring(0, path.length - 1);
-                          final found = roots
-                              .where((w) => w['path'] == path)
-                              .firstOrNull;
-                          if (found != null) {
-                            Navigator.pop(sheet, found);
-                            return;
-                          }
-                          if (roots.any(
-                            (w) =>
-                                field(w, 'path').isNotEmpty &&
-                                path.startsWith('${w['path']}/'),
-                          )) {
-                            Navigator.pop(sheet, <String, dynamic>{
-                              'id': 'dir:$path',
-                              'name': path.split('/').last,
-                              'path': path,
-                            });
-                            return;
-                          }
-                          if (!admin) {
-                            redraw(
-                              () => message =
-                                  '目录不在已授权范围。请在电脑的 Rove 窗口输入 workspace $path，再刷新目录。',
-                            );
-                            return;
-                          }
-                          redraw(() => saving = true);
-                          try {
-                            final v = await c.transport.request(
-                              '/v1/workspaces',
-                              body: {'path': path, 'name': ''},
-                            );
-                            final updated = objects(v['workspaces']);
-                            final selected =
-                                updated
-                                    .where((w) => w['path'] == path)
-                                    .firstOrNull ??
-                                updated.last;
-                            await c.refresh();
-                            if (sheet.mounted) Navigator.pop(sheet, selected);
-                          } catch (e) {
-                            if (ctx.mounted)
-                              redraw(() {
-                                message = e.toString();
-                                saving = false;
-                              });
-                          }
-                        },
-                  child: const Text('使用此目录'),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    if (result != null && mounted)
-      setState(() {
-        roots = objects(c.workbench['workspaces']);
-        workspace = result;
-      });
+    final result = await pickDirectory(context, c, workspace);
+    if (mounted && result != null) setState(() => workspace = result);
   }
 
   @override
@@ -242,7 +97,7 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
             const Divider(),
             ChoiceRow(
               Icons.folder_outlined,
-              '工作区',
+              '工作目录',
               field(workspace, 'name'),
               _choosePath,
               detail: field(workspace, 'path'),
@@ -288,16 +143,18 @@ class _NewSessionSheetState extends State<NewSessionSheet> {
               ),
             const SizedBox(height: 14),
             FilledButton(
-              onPressed: () => Navigator.pop(context, <String, dynamic>{
-                'workspace_id': workspace['id'],
-                if (agent == 'codex' && model.isNotEmpty) 'model': model,
-                if (agent == 'codex' && effort != null) 'effort': effort,
-                if (agent == 'codex' && fast != null) 'fast': fast,
-                if (agent != 'codex') ...{
-                  'profile': agent,
-                  'name': 'Rove $agent',
-                },
-              }),
+              onPressed: workspace['id'] == null
+                  ? null
+                  : () => Navigator.pop(context, <String, dynamic>{
+                      'workspace_id': workspace['id'],
+                      if (agent == 'codex' && model.isNotEmpty) 'model': model,
+                      if (agent == 'codex' && effort != null) 'effort': effort,
+                      if (agent == 'codex' && fast != null) 'fast': fast,
+                      if (agent != 'codex') ...{
+                        'profile': agent,
+                        'name': 'Rove $agent',
+                      },
+                    }),
               child: Text(
                 agent == 'codex' ? '创建会话' : '启动 ${providers[agent]} 终端',
               ),

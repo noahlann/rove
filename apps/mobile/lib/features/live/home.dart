@@ -150,6 +150,38 @@ class _NativePermissionDialogState extends State<NativePermissionDialog> {
   }
 }
 
+typedef SessionRow = ({RoveController owner, Json data, int depth});
+
+List<SessionRow> sessionTree(List<MachineRow> rows) {
+  final present = {for (final row in rows) (row.owner, row.data['id'])};
+  final children = <(RoveController, String), List<MachineRow>>{};
+  final roots = <MachineRow>[];
+  for (final row in rows) {
+    final parent = (row.data['subagent'] as Map?)?['parent_id'];
+    if (parent is String && present.contains((row.owner, parent))) {
+      (children[(row.owner, parent)] ??= []).add(row);
+    } else {
+      roots.add(row);
+    }
+  }
+  final visited = <(RoveController, String)>{};
+  final result = <SessionRow>[];
+  void visit(MachineRow row, int depth) {
+    final key = (row.owner, field(row.data, 'id'));
+    if (!visited.add(key)) return;
+    result.add((owner: row.owner, data: row.data, depth: depth));
+    for (final child in children[key] ?? const <MachineRow>[]) {
+      visit(child, depth + 1);
+    }
+  }
+
+  // Orphans still identify as subagents when a filter or page hides their parent.
+  for (final row in roots.followedBy(rows)) {
+    visit(row, row.data['subagent'] == null ? 0 : 1);
+  }
+  return result;
+}
+
 bool isCurrentSession(Json task) =>
     task['origin'] != 'history' &&
     task['archived'] != true &&
@@ -965,8 +997,9 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
         id = field(detail, 'task_id');
         await c.markRead(detail);
         if (!mounted || attempt != _opening) return;
-        if (detail['kind'] == 'completed' &&
-            field(detail, 'answer').isNotEmpty) {
+        if ((detail['kind'] == 'completed' &&
+                field(detail, 'answer').isNotEmpty) ||
+            detail['kind'] == 'failed') {
           setState(() {
             _pending = null;
             _localError = null;
@@ -1269,11 +1302,6 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     final c = _all && _multiple ? await _pickMachine(targetOnly: true) : this.c;
     if (c == null || !mounted || !c.control || c.disposed || !c.connected)
       return;
-    final workspaces = objects(c.workbench['workspaces']);
-    if (workspaces.isEmpty) {
-      setState(() => _localError = '${_name(c)} 没有可用工作区');
-      return;
-    }
     final fields = await showModalBottomSheet<Json>(
       context: context,
       isScrollControlled: true,
@@ -1686,31 +1714,36 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
     final loading =
         source.isHistory && pages.any((p) => p == null || p.loading);
     final live = source == _HomePage.live;
-    final list = _collect(
-      (c) =>
-          (live
-                  ? c.tasks.where(isCurrentSession)
-                  : _history[(source, c)]?.items ?? const <Json>[])
-              .where(
-                (task) =>
-                    (_query.isEmpty ||
-                        '${task['title']} ${task['id']} ${task['workspace']}'
-                            .toLowerCase()
-                            .contains(_query.toLowerCase())) &&
-                    (!live ||
-                        _filter == 'all' ||
-                        _filter == 'attention' &&
-                            (task['pending_count'] as num? ?? 0) > 0 ||
-                        _filter == 'running' &&
-                            ['running', 'starting'].contains(task['status']) ||
-                        _filter == 'idle' &&
-                            [
-                              'idle',
-                              'failed',
-                              'interrupted',
-                            ].contains(task['status'])),
-              ),
-      'updated_at_ms',
+    final list = sessionTree(
+      _collect(
+        (c) =>
+            (live
+                    ? c.tasks.where(isCurrentSession)
+                    : _history[(source, c)]?.items ?? const <Json>[])
+                .where(
+                  (task) =>
+                      (_query.isEmpty ||
+                          '${task['title']} ${task['id']} ${task['workspace']} ${task['subagent'] ?? ''}'
+                              .toLowerCase()
+                              .contains(_query.toLowerCase())) &&
+                      (!live ||
+                          _filter == 'all' ||
+                          _filter == 'attention' &&
+                              (task['pending_count'] as num? ?? 0) > 0 ||
+                          _filter == 'running' &&
+                              [
+                                'running',
+                                'starting',
+                              ].contains(task['status']) ||
+                          _filter == 'idle' &&
+                              [
+                                'idle',
+                                'failed',
+                                'interrupted',
+                              ].contains(task['status'])),
+                ),
+        'updated_at_ms',
+      ),
     );
     return CustomScrollView(
       key: PageStorageKey('sessions-${source.name}$_scopeKey'),
@@ -1839,6 +1872,8 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
             final pending = (task['pending_count'] as num? ?? 0).toInt();
             final running = ['running', 'starting'].contains(status);
             final workspace = (task['workspace'] as Map?)?['name'] ?? 'Codex';
+            final depth = list[index].depth;
+            final agent = (task['subagent'] as Map?)?['name'];
             final theme = Theme.of(context), scheme = theme.colorScheme;
             return Padding(
               key: ValueKey((owner, task['id'])),
@@ -1853,13 +1888,17 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                 child: Column(
                   children: [
                     ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
+                      contentPadding: EdgeInsets.fromLTRB(
+                        16 + depth.clamp(0, 4) * 16.0,
+                        10,
+                        16,
+                        10,
                       ),
                       leading: RoveIconTile(
                         pending > 0
                             ? Icons.pending_actions_rounded
+                            : depth > 0
+                            ? Icons.subdirectory_arrow_right_rounded
                             : running
                             ? Icons.equalizer_rounded
                             : Icons.chat_bubble_outline_rounded,
@@ -1871,7 +1910,10 @@ class _LiveHomeState extends State<LiveHome> with WidgetsBindingObserver {
                         size: 40,
                       ),
                       title: Text(
-                        sessionTitle(task),
+                        [
+                          if (depth > 0) agent ?? '子 Agent',
+                          sessionTitle(task),
+                        ].join(' · '),
                         style: theme.textTheme.titleMedium,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,

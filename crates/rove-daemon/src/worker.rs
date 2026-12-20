@@ -20,7 +20,7 @@ pub struct StoreHandle {
     sender: mpsc::Sender<Job>,
     updates: broadcast::Sender<Arc<LiveUpdate>>,
     pub(crate) workbench: broadcast::Sender<Arc<crate::codex::Update>>,
-    pub(crate) desktop: broadcast::Sender<(String,i64)>,
+    pub(crate) desktop: broadcast::Sender<(String, i64)>,
     pub(crate) notice_sound: watch::Sender<bool>,
     pub(crate) push: Option<Arc<crate::push::PushKit>>,
     pub(crate) prompts: Arc<crate::permissions::Prompts>,
@@ -67,7 +67,8 @@ impl StoreHandle {
                             Err(error) => return Err(error),
                         }
                     }
-                    let sound = store.setting("notification_preferences")?
+                    let sound = store
+                        .setting("notification_preferences")?
                         .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
                         .and_then(|p| p["notify_sound"].as_bool())
                         .unwrap_or(true);
@@ -108,9 +109,11 @@ impl StoreHandle {
 
     pub(crate) fn notification_frame(&self, notice: &rove_store::WebNotification) -> Utf8Bytes {
         let id = &notice.id;
-        let ready = notice.created_at_ms.saturating_add(if notice.status == "open" {0} else {2000});
+        let ready = notice
+            .created_at_ms
+            .saturating_add(if notice.status == "open" { 0 } else { 2000 });
         if self.desktop.receiver_count() > 0 && id.len() <= 4096 {
-            let _ = self.desktop.send((id.to_owned(),ready));
+            let _ = self.desktop.send((id.to_owned(), ready));
         }
         let mut frame = serde_json::json!({"type":"notification","notification":notice});
         frame["notification"]["notify_sound"] = (*self.notice_sound.borrow()).into();

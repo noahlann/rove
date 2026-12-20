@@ -49,7 +49,17 @@ pub(crate) async fn manage(
 ) -> Result<(StatusCode, Json<WorkReceipt>), ApiError> {
     if !matches!(
         operation.as_str(),
-        "rename" | "archive" | "unarchive" | "fork" | "revert" | "goal-set" | "goal-clear" | "settings" | "compact"
+        "rename"
+            | "archive"
+            | "delete"
+            | "unarchive"
+            | "fork"
+            | "revert"
+            | "goal-set"
+            | "goal-clear"
+            | "settings"
+            | "compact"
+            | "review"
     ) {
         return Err(CodexError::Invalid("Unknown session operation".into()).into());
     }
@@ -164,7 +174,10 @@ fn command(payload: Result<Json<WorkCommand>, JsonRejection>) -> Result<WorkComm
 }
 
 pub(crate) async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(engine(&state)?.list().await?))
+    let mut result = engine(&state)?.list().await?;
+    result["capabilities"]["native_slash"] =
+        Value::Bool(result["mode"] == "shared_codex" && crate::terminal::codex_tui_installed());
+    Ok(Json(result))
 }
 pub(crate) async fn task(
     State(state): State<AppState>,

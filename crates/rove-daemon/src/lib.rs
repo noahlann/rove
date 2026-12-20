@@ -109,7 +109,14 @@ pub fn app_with_codex(
         .route("/v1/devices", get(identity::devices))
         .route("/v1/devices/{id}/revoke", post(identity::revoke))
         .route("/v1/notifications", get(identity::notices))
-        .route("/v1/notifications/read-all", post(identity::read_all_notices))
+        .route(
+            "/v1/notifications/read-all",
+            post(identity::read_all_notices),
+        )
+        .route(
+            "/v1/notifications/read-session",
+            post(identity::read_session),
+        )
         .route("/v1/notifications/clear", post(identity::clear_notices))
         .route("/v1/notifications/{id}", get(push::notice))
         .route("/v1/push/route/{route}", get(push::resolve))
@@ -129,6 +136,7 @@ pub fn app_with_codex(
         .route("/v1/workbench/catalog", get(codex::routes::catalog))
         .route("/v1/workbench/attention", get(codex::routes::attention))
         .route("/v1/workspaces", post(codex::routes::workspace))
+        .route("/v1/workspaces/directories", get(files::directories))
         .route("/v1/commands/{id}", get(codex::routes::receipt))
         .route("/v1/tasks", post(codex::routes::create))
         .route("/v1/tasks/{id}", get(codex::routes::task))
@@ -192,6 +200,7 @@ async fn authorize(State(state): State<AppState>, mut request: Request, next: Ne
         || request.method() == axum::http::Method::HEAD
         || path == "/v1/push/device"
         || path == "/v1/notifications/read-all"
+        || path == "/v1/notifications/read-session"
         || (path.starts_with("/v1/notifications/") && path.ends_with("/read"));
     if !read_action && !principal.control() {
         return ApiError::new(
@@ -419,6 +428,43 @@ mod tests {
         Request::builder()
             .uri(path)
             .header(AUTHORIZATION, "Bearer test-token-1234567890")
+    }
+
+    #[tokio::test]
+    async fn paired_control_browses_unregistered_directories_without_admin() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project")).unwrap();
+        std::fs::write(root.path().join("file"), "not a directory").unwrap();
+        let store = StoreHandle::open(PathBuf::from(":memory:"), true)
+            .await
+            .unwrap();
+        store
+            .run(|store| {
+                for scope in ["control", "read"] {
+                    store.create_ticket(scope, scope, 100, 1)?;
+                    let token = identity::hash(&format!("paired-device-{scope}"));
+                    store.exchange_ticket(scope, &token, scope, scope, 2)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = app(store, "test-token-1234567890").unwrap();
+        let path = root.path().strip_prefix("/").unwrap().to_str().unwrap();
+        for (scope, expected) in [("control", StatusCode::OK), ("read", StatusCode::FORBIDDEN)] {
+            let req = Request::builder()
+                .uri(format!("/v1/workspaces/directories?path={path}"))
+                .header(AUTHORIZATION, format!("Bearer paired-device-{scope}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(page["items"], serde_json::json!([{"name":"project"}]));
+            }
+        }
     }
 
     #[tokio::test]

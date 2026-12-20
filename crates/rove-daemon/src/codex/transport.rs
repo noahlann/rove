@@ -299,7 +299,7 @@ impl Connection {
 }
 
 #[cfg(unix)]
-fn codex_home() -> anyhow::Result<PathBuf> {
+pub(super) fn codex_home() -> anyhow::Result<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".codex")))

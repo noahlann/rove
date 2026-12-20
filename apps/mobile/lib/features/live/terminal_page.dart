@@ -4,14 +4,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'voice.dart';
+import 'directory_picker.dart';
+import 'slash_commands.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:xterm/xterm.dart';
 import '../../core/controller.dart';
 import '../../core/transport.dart';
 
 class TerminalPage extends StatefulWidget {
-  const TerminalPage({super.key, required this.controller, this.initialPane});
+  const TerminalPage({
+    super.key,
+    required this.controller,
+    this.initialPane,
+    this.initialCommand,
+  });
   final String? initialPane;
+  final String? initialCommand;
   final RoveController controller;
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -82,6 +90,10 @@ class _TerminalPageState extends State<TerminalPage>
     if (widget.initialPane == null) {
       _load();
     } else {
+      if (widget.initialCommand != null) {
+        _textInput.text = widget.initialCommand!;
+        _showTextInput = true;
+      }
       _open(widget.initialPane!);
     }
     _renew = Timer.periodic(const Duration(seconds: 10), (_) {
@@ -395,12 +407,7 @@ class _TerminalPageState extends State<TerminalPage>
     String session = existing == null
         ? ''
         : field(existing, 'native_session_id');
-    final roots = objects(c.workbench['workspaces']);
-    if (roots.isEmpty) {
-      setState(() => _error = '电脑上还没有可用的工作区');
-      return;
-    }
-    var workspace = field(roots.first, 'id');
+    var workspace = initialDirectory(c);
     Json? attempt;
     String? failure;
     bool busy = false;
@@ -421,20 +428,23 @@ class _TerminalPageState extends State<TerminalPage>
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              DropdownButton<String>(
-                value: workspace,
-                isExpanded: true,
-                items: roots
-                    .map(
-                      (item) => DropdownMenuItem(
-                        value: field(item, 'id'),
-                        child: Text(field(item, 'name')),
-                      ),
-                    )
-                    .toList(),
-                onChanged: busy
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(field(workspace, 'name')),
+                subtitle: Text(
+                  field(workspace, 'path'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: busy
                     ? null
-                    : (value) => setDialog(() => workspace = value!),
+                    : () async {
+                        final next = await pickDirectory(context, c, workspace);
+                        if (context.mounted && next != null)
+                          setDialog(() => workspace = next);
+                      },
               ),
               if (selected['resume'] == true) ...[
                 DropdownButton<String>(
@@ -485,7 +495,7 @@ class _TerminalPageState extends State<TerminalPage>
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: busy
+              onPressed: busy || workspace['id'] == null
                   ? null
                   : () async {
                       if (action != 'new' && !_uuid.hasMatch(session)) {
@@ -498,7 +508,7 @@ class _TerminalPageState extends State<TerminalPage>
                       });
                       try {
                         final settings = {
-                          'workspace_id': workspace,
+                          'workspace_id': workspace['id'],
                           'profile': profile,
                           'name': 'Rove $profile',
                           if (action != 'new') ...{
@@ -508,7 +518,7 @@ class _TerminalPageState extends State<TerminalPage>
                         };
                         if (attempt == null ||
                             attempt!['profile'] != profile ||
-                            attempt!['workspace_id'] != workspace ||
+                            attempt!['workspace_id'] != workspace['id'] ||
                             attempt!['session_id'] != settings['session_id'] ||
                             attempt!['native_action'] !=
                                 settings['native_action'])
@@ -650,6 +660,20 @@ class _TerminalPageState extends State<TerminalPage>
         } catch (e) {
           if (mounted) setState(() => _error = e.toString());
         }
+    }
+  }
+
+  Future<void> _commands() async {
+    final scope = (_id, _epoch, _token);
+    final choice = await slashPalette(context, terminal: true);
+    if (!mounted || !owns || choice == null || scope != (_id, _epoch, _token))
+      return;
+    final text = _textInput.value;
+    try {
+      _textInput.value = insertSpeech(text, choice, 4000);
+      setState(() => _showTextInput = true);
+    } catch (e) {
+      setState(() => _error = e.toString());
     }
   }
 
@@ -902,6 +926,11 @@ class _TerminalPageState extends State<TerminalPage>
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
+                      IconButton(
+                        tooltip: 'Codex 斜杠命令',
+                        onPressed: _commands,
+                        icon: const Icon(Icons.terminal_rounded),
+                      ),
                       for (final key in {
                         'Ctrl-C': '\x03',
                         'Esc': '\x1b',

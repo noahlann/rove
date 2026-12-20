@@ -80,7 +80,7 @@ pub struct HumanRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all="camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct TokenCounts {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
@@ -90,7 +90,7 @@ pub struct TokenCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all="camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     pub total: TokenCounts,
     pub last: TokenCounts,
@@ -98,8 +98,16 @@ pub struct TokenUsage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subagent {
+    pub parent_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskView {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
     #[serde(default)]
     pub history_generation: String,
     pub runtime_epoch: String,
@@ -135,6 +143,8 @@ pub struct TaskView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
     #[serde(default)]
     pub history_generation: String,
     pub runtime_epoch: String,
@@ -152,6 +162,7 @@ impl TaskView {
     pub fn summary(&self) -> TaskSummary {
         TaskSummary {
             id: self.id.clone(),
+            subagent: self.subagent.clone(),
             history_generation: self.history_generation.clone(),
             runtime_epoch: self.runtime_epoch.clone(),
             title: self.title.clone(),

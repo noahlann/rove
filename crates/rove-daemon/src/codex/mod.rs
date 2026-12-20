@@ -102,6 +102,13 @@ enum Action {
         reply: Reply<Value>,
     },
     List(Reply<Value>),
+    Roots(Reply<Vec<Workspace>>),
+    TerminalTarget {
+        id: String,
+        epoch: String,
+        history: String,
+        reply: Reply<String>,
+    },
     Subscribe(String, Reply<(TaskView, broadcast::Receiver<Arc<Update>>)>),
     MediaScope(String, String, Reply<(String, bool)>),
     Execute {
@@ -290,7 +297,8 @@ impl CodexHandle {
         id: String,
         path: String,
     ) -> Result<(String, bool), CodexError> {
-        self.request(|reply| Action::MediaScope(id, path, reply)).await
+        self.request(|reply| Action::MediaScope(id, path, reply))
+            .await
     }
     pub(crate) async fn execute(
         &self,
@@ -337,6 +345,23 @@ impl CodexHandle {
     pub(crate) async fn catalog(&self) -> Result<Value, CodexError> {
         self.request(Action::Catalog).await
     }
+    pub(crate) async fn roots(&self) -> Result<Vec<Workspace>, CodexError> {
+        self.request(Action::Roots).await
+    }
+    pub(crate) async fn terminal_target(
+        &self,
+        id: String,
+        epoch: String,
+        history: String,
+    ) -> Result<String, CodexError> {
+        self.request(|reply| Action::TerminalTarget {
+            id,
+            epoch,
+            history,
+            reply,
+        })
+        .await
+    }
     pub(crate) async fn receipt(&self, id: String) -> Result<WorkReceipt, CodexError> {
         self.request(|reply| Action::Receipt(id, reply)).await
     }
@@ -363,19 +388,23 @@ pub(crate) async fn resolve_workspace(
     if let Some(registered) = roots.iter().find(|w| w.id == id) {
         return Ok(registered.clone());
     }
-    let invalid = || CodexError::Invalid("请选择已登记的电脑工作区或其子目录".into());
-    let path = id.strip_prefix("dir:").filter(|s| s.len() <= 1024).ok_or_else(invalid)?;
-    let path = std::path::Path::new(path);
-    let root = roots.iter().find(|w| path.starts_with(&w.path)).ok_or_else(invalid)?;
-    let relative = path.strip_prefix(&root.path).ok().and_then(|p| p.to_str()).ok_or_else(invalid)?.to_owned();
-    let parent = root.path.clone();
-    tokio::task::spawn_blocking(move || crate::files::workspace_file(&parent, &relative, true))
-        .await.map_err(|e| CodexError::Unavailable(e.to_string()))?
-        .map_err(|_| CodexError::Invalid("目录不存在或不是工作区内的普通目录".into()))?;
+    let path = id
+        .strip_prefix("dir:")
+        .filter(|path| path.starts_with('/') && path.len() <= 1024)
+        .ok_or_else(|| CodexError::Invalid("请选择电脑上的绝对目录".into()))?;
+    let relative = path.trim_start_matches('/').to_owned();
+    tokio::task::spawn_blocking(move || crate::files::workspace_file("/", &relative, true))
+        .await
+        .map_err(|e| CodexError::Unavailable(e.to_string()))?
+        .map_err(|_| CodexError::Invalid("目录不存在、不可访问或包含符号链接".into()))?;
     Ok(Workspace {
         id: id.to_owned(),
-        name: path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?.to_owned(),
-        path: path.to_string_lossy().into_owned(),
+        name: std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("/")
+            .to_owned(),
+        path: path.to_owned(),
     })
 }
 
@@ -390,7 +419,59 @@ fn live_epoch(engine: &str, execution: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+pub(crate) async fn remote_endpoint(epoch: &str) -> Result<String, CodexError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let socket = transport::codex_home()
+            .map_err(|e| CodexError::Unavailable(e.to_string()))?
+            .join("app-server-control/app-server-control.sock");
+        let meta = tokio::fs::metadata(&socket)
+            .await
+            .map_err(|e| CodexError::Unavailable(e.to_string()))?;
+        let current = format!("shared-{}-{}", meta.dev(), meta.ino());
+        if socket.is_absolute()
+            && meta.file_type().is_socket()
+            && live_epoch(&current, epoch)
+            && let Some(path) = socket.to_str()
+        {
+            return Ok(format!("unix://{path}"));
+        }
+    }
+    Err(CodexError::Conflict("共享服务已变化，请重新同步".into()))
+}
+
 impl Actor {
+    async fn terminal_target(
+        &mut self,
+        id: &str,
+        epoch: &str,
+        history: &str,
+        native: &mut mpsc::Receiver<Result<Value, String>>,
+    ) -> Result<String, CodexError> {
+        if !self.shared || self.diagnostic.is_some() || !live_epoch(&self.epoch, epoch) {
+            return Err(CodexError::Conflict(
+                "原生终端需要已连接的共享 Codex".into(),
+            ));
+        }
+        let loaded = self
+            .loaded_threads(native)
+            .await
+            .map_err(CodexError::Unavailable)?;
+        let task = self.tasks.get(id).ok_or(CodexError::NotFound)?;
+        if !loaded.contains(id)
+            || task.runtime_epoch != epoch
+            || task.history_generation != history
+            || matches!(task.status.as_str(), "offline" | "archived")
+            || !task.requests.is_empty()
+        {
+            return Err(CodexError::Conflict(
+                "会话已变化或有待处理请求，请返回会话核对".into(),
+            ));
+        }
+        Ok(task.workspace.path.clone())
+    }
+
     async fn run(
         mut self,
         mut actions: mpsc::Receiver<Action>,
@@ -408,13 +489,18 @@ impl Actor {
                         let _=reply.send(result);
                     }
                     Some(Action::Workspace{name,path,remove,reply}) => { let value=self.change_workspace(name,path,remove).await;let _=reply.send(value); }
+                    Some(Action::Roots(reply)) => { let _ = reply.send(Ok(self.workspaces.clone())); }
+                    Some(Action::TerminalTarget { id, epoch, history, reply }) => {
+                        let result = self.terminal_target(&id, &epoch, &history, &mut native).await;
+                        let _ = reply.send(result);
+                    }
                     Some(Action::List(reply)) => {
                         if self.shared && self.diagnostic.is_none() {
                             if let Err(error) = self.discover(&mut native).await { let _ = reply.send(Err(CodexError::Unavailable(error))); continue; }
                         }
                         let mut tasks = self.tasks.values().map(TaskView::summary).collect::<Vec<_>>();
                         tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at_ms));
-                        let _ = reply.send(Ok(json!({"connected":self.diagnostic.is_none(), "provider":"codex", "version":self.version, "mode":if self.shared {"shared_codex"} else {"managed_codex"}, "protocol":if self.shared {"app-server/unix-websocket"} else {"app-server/stdio"}, "capabilities":{"start":true,"prompt":true,"approve":true,"answer":true,"interrupt":true,"rename":true,"archive":true,"unarchive":self.shared,"models":true,"live_attach":self.shared,"cold_resume":self.shared,"steer":self.shared,"history":self.shared,"fork":self.shared,"revert":self.shared,"artifacts":true,"terminal":false,"push":self.store.push.is_some(),"web_notifications":true,"ordered_input":true,"image_input":true,"image_output":true,"file_diffs":true,"thread_settings":self.shared,"plan_mode":self.shared,"goals":self.shared,"compact":self.shared}, "workspaces":self.workspaces, "tasks":tasks, "error":self.diagnostic})));
+                        let _ = reply.send(Ok(json!({"connected":self.diagnostic.is_none(), "provider":"codex", "version":self.version, "mode":if self.shared {"shared_codex"} else {"managed_codex"}, "protocol":if self.shared {"app-server/unix-websocket"} else {"app-server/stdio"}, "capabilities":{"start":true,"prompt":true,"approve":true,"answer":true,"interrupt":true,"rename":true,"archive":true,"delete":true,"review":self.shared,"unarchive":self.shared,"models":true,"live_attach":self.shared,"cold_resume":self.shared,"steer":self.shared,"history":self.shared,"fork":self.shared,"revert":self.shared,"artifacts":true,"terminal":false,"push":self.store.push.is_some(),"web_notifications":true,"ordered_input":true,"image_input":true,"image_output":true,"file_diffs":true,"thread_settings":self.shared,"plan_mode":self.shared,"goals":self.shared,"compact":self.shared}, "workspaces":self.workspaces, "tasks":tasks, "error":self.diagnostic})));
                     }
                     Some(Action::MediaScope(id, path, reply)) => {
                         if self.shared && self.diagnostic.is_none() && !self.hydrated.contains(&id) {
@@ -610,25 +696,47 @@ impl Actor {
             .await?;
         let mut workspace = None;
         let model = command.model.as_deref().or_else(|| {
-            self.tasks.get(task_id.as_deref()?).map(|t| t.model.as_str())
+            self.tasks
+                .get(task_id.as_deref()?)
+                .map(|t| t.model.as_str())
         });
         let catalog = self.models.iter().find(|m| match model {
             Some(id) if !id.is_empty() => m["id"] == id,
             _ => m["default"] == true,
         });
         if let Some(effort) = command.effort.as_deref() {
-            let advertised = catalog.and_then(|m| m["efforts"].as_array())
+            let advertised = catalog
+                .and_then(|m| m["efforts"].as_array())
                 .is_some_and(|options| options.iter().any(|e| e["reasoningEffort"] == effort));
-            if effort.trim().is_empty() || effort.len() > 32 || effort.chars().any(char::is_control)
-                || (kind == "settings" && !advertised &&
-                    !matches!(effort,"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"|"persistant"|"persistent")) {
+            if effort.trim().is_empty()
+                || effort.len() > 32
+                || effort.chars().any(char::is_control)
+                || (kind == "settings"
+                    && !advertised
+                    && !matches!(
+                        effort,
+                        "none"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "high"
+                            | "xhigh"
+                            | "max"
+                            | "ultra"
+                            | "persistant"
+                            | "persistent"
+                    ))
+            {
                 return Err(CodexError::Invalid("不支持的推理强度".into()));
             }
         }
         let service_tier = match command.fast {
             Some(true) => {
-                let tier = catalog.and_then(|m| m["fast_tier"].as_str())
-                    .ok_or_else(|| CodexError::Invalid("当前模型未提供 Fast，请刷新模型列表".into()))?;
+                let tier = catalog
+                    .and_then(|m| m["fast_tier"].as_str())
+                    .ok_or_else(|| {
+                        CodexError::Invalid("当前模型未提供 Fast，请刷新模型列表".into())
+                    })?;
                 Some(Some(tier.to_owned()))
             }
             Some(false) => Some(None),
@@ -645,7 +753,11 @@ impl Actor {
             {
                 return Err(CodexError::Overloaded);
             }
-            let selected = resolve_workspace(&self.workspaces, command.workspace_id.as_deref().unwrap_or("")).await?;
+            let selected = resolve_workspace(
+                &self.workspaces,
+                command.workspace_id.as_deref().unwrap_or(""),
+            )
+            .await?;
             let mut params = json!({"cwd":selected.path,"sandbox":"workspace-write","approvalPolicy":"untrusted","developerInstructions":"你正在 Rove 的真实受管会话中工作。默认用简体中文说明结果；使用原生工具执行用户任务，准确报告结果。不要启动额外子代理。"});
             if let Some(model) = &command.model {
                 validate_model(model)?;
@@ -672,10 +784,10 @@ impl Actor {
                 return Err(CodexError::Overloaded);
             }
             if kind == "message"
-                && self
-                    .pending
-                    .values()
-                    .any(|pending| matches!(pending.kind.as_str(), "message" | "compact") && pending.task_id == task_id)
+                && self.pending.values().any(|pending| {
+                    matches!(pending.kind.as_str(), "message" | "compact")
+                        && pending.task_id == task_id
+                })
             {
                 return Err(CodexError::Conflict(
                     "Wait for the pending message or compaction acknowledgment".into(),
@@ -701,40 +813,42 @@ impl Actor {
             }
             match kind {
                 "settings" => {
-                    if !self.shared || matches!(task.status.as_str(),"offline"|"archived") {
+                    if !self.shared || matches!(task.status.as_str(), "offline" | "archived") {
                         return Err(CodexError::Unavailable("当前会话不支持原生设置更新".into()));
                     }
-                    let mut params=json!({"threadId":task.id});
-                    if let Some(model)=command.model.as_deref(){
+                    let mut params = json!({"threadId":task.id});
+                    if let Some(model) = command.model.as_deref() {
                         validate_model(model)?;
-                        params["model"]=json!(model);
+                        params["model"] = json!(model);
                     }
-                    if let Some(effort)=command.effort.as_deref(){
-                        params["effort"]=json!(effort);
+                    if let Some(effort) = command.effort.as_deref() {
+                        params["effort"] = json!(effort);
                     }
                     if let Some(tier) = &service_tier {
                         params["serviceTier"] = json!(tier);
                     }
-                    if let Some(mode)=command.collaboration_mode.as_deref(){
-                        if !matches!(mode,"default"|"plan"){
+                    if let Some(mode) = command.collaboration_mode.as_deref() {
+                        if !matches!(mode, "default" | "plan") {
                             return Err(CodexError::Invalid("请选择执行或规划".into()));
                         }
-                        let model=command.model.as_deref().unwrap_or(&task.model);
+                        let model = command.model.as_deref().unwrap_or(&task.model);
                         validate_model(model)?;
-                        params["collaborationMode"]=json!({"mode":mode,"settings":{
+                        params["collaborationMode"] = json!({"mode":mode,"settings":{
                             "model":model,"reasoning_effort":command.effort.as_ref().or(task.effort.as_ref()),
                             "developer_instructions":null}});
                     }
-                    if command.model.is_none() && command.effort.is_none() && command.collaboration_mode.is_none() && service_tier.is_none(){
+                    if command.model.is_none()
+                        && command.effort.is_none()
+                        && command.collaboration_mode.is_none()
+                        && service_tier.is_none()
+                    {
                         return Err(CodexError::Invalid("没有要更新的设置".into()));
                     }
-                    ("thread/settings/update",params)
+                    ("thread/settings/update", params)
                 }
                 "compact" => {
                     if !self.shared {
-                        return Err(CodexError::Unavailable(
-                            "当前适配器不支持上下文压缩".into(),
-                        ));
+                        return Err(CodexError::Unavailable("当前适配器不支持上下文压缩".into()));
                     }
                     if command.history_generation.as_ref() != Some(&task.history_generation)
                         || !matches!(task.status.as_str(), "idle" | "interrupted" | "failed")
@@ -834,6 +948,33 @@ impl Actor {
                         ));
                     }
                     ("thread/archive", json!({"threadId":task.id}))
+                }
+                "delete" => {
+                    if matches!(task.status.as_str(), "running" | "starting")
+                        || !task.requests.is_empty()
+                        || self.pending.values().any(|p| p.task_id == task_id)
+                    {
+                        return Err(CodexError::Conflict(
+                            "停止当前回合并处理待办后再删除会话".into(),
+                        ));
+                    }
+                    ("thread/delete", json!({"threadId":task.id}))
+                }
+                "review" => {
+                    if !self.shared
+                        || matches!(task.status.as_str(), "running" | "starting")
+                        || !task.requests.is_empty()
+                    {
+                        return Err(CodexError::Conflict("代码审查需要空闲的共享会话".into()));
+                    }
+                    (
+                        "review/start",
+                        json!({
+                            "threadId": task.id,
+                            "delivery": "inline",
+                            "target": {"type":"uncommittedChanges"}
+                        }),
+                    )
                 }
                 "unarchive" => {
                     if !self.shared || task.status != "offline" {
@@ -944,13 +1085,18 @@ impl Actor {
                     }
                     let result = projection::decision_result(request, command)?;
                     if request.id.starts_with("async:") {
-                        if task.status!="running" || task.turn_id.as_ref()!=Some(&request.turn_id) {
+                        if task.status != "running"
+                            || task.turn_id.as_ref() != Some(&request.turn_id)
+                        {
                             return Err(CodexError::Conflict("问题所属回合已结束".into()));
                         }
-                        let text=questions::answer(request,&result)?;
-                        ("turn/steer",json!({"threadId":task.id,"expectedTurnId":request.turn_id,
-                            "input":[{"type":"text","text":text,"text_elements":[]}],"clientUserMessageId":command.command_id}))
-                    }else{
+                        let text = questions::answer(request, &result)?;
+                        (
+                            "turn/steer",
+                            json!({"threadId":task.id,"expectedTurnId":request.turn_id,
+                            "input":[{"type":"text","text":text,"text_elements":[]}],"clientUserMessageId":command.command_id}),
+                        )
+                    } else {
                         ("", json!({"id":request.native_id,"result":result}))
                     }
                 }
@@ -1011,7 +1157,11 @@ impl Actor {
         }
         self.serial += 1;
         let id = format!("rove-{}", self.serial);
-        let kind = if kind=="decision" && method=="turn/steer" {"async_answer"}else{kind};
+        let kind = if kind == "decision" && method == "turn/steer" {
+            "async_answer"
+        } else {
+            kind
+        };
         let message = if kind == "decision" {
             params
         } else {

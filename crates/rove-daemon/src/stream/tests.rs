@@ -430,10 +430,14 @@ async fn multiple_computers_accept_the_same_set_of_independent_clients() {
             let token = format!("fixture-device-{phone}-server-{index}");
             let hash = crate::identity::hash(&token);
             let id = format!("phone-{phone}");
-            server.store.run(move |store| {
-                store.create_ticket(&id, "read", 100, 1)?;
-                store.exchange_ticket(&id, &hash, &id, "Phone", 2)
-            }).await.unwrap();
+            server
+                .store
+                .run(move |store| {
+                    store.create_ticket(&id, "read", 100, 1)?;
+                    store.exchange_ticket(&id, &hash, &id, "Phone", 2)
+                })
+                .await
+                .unwrap();
             let (mut client, _) = connect_async(&server.url).await.unwrap();
             send(&mut client, json!({"type":"authenticate","token":token})).await;
             assert_eq!(receive(&mut client).await["scope"], "read");

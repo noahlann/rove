@@ -48,8 +48,16 @@ class RoveController extends ChangeNotifier {
         viewingLatest?.call() == true;
   }
 
-  Future<void> markRead(Json notice) async {
+  final _reading = <String, Future<void>>{};
+  Future<void> markRead(Json notice) {
     final id = field(notice, 'id');
+    return _reading.putIfAbsent(
+      id,
+      () => _markRead(id, notice).whenComplete(() => _reading.remove(id)),
+    );
+  }
+
+  Future<void> _markRead(String id, Json notice) async {
     await transport.request(
       '/v1/notifications/${Uri.encodeComponent(id)}/read',
       body: {},
@@ -103,6 +111,35 @@ class RoveController extends ChangeNotifier {
       clearingNotices = false;
       if (!disposed) notifyListeners();
     }
+  }
+
+  Future<void> markSessionResults(List<Json> pending, int through) async {
+    final version = _noticeVersion;
+    final ids = pending.map((n) => n['id']).toSet();
+    final response = await transport.request(
+      '/v1/notifications/read-session',
+      body: {
+        'task_id': selected,
+        'runtime_epoch': task!['runtime_epoch'],
+        'through_ms': through,
+      },
+    );
+    if (disposed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var changed = 0;
+    for (final notice in notifications) {
+      if (ids.contains(notice['id']) && notice['read_at_ms'] == null) {
+        notice['read_at_ms'] = now;
+        changed++;
+      }
+    }
+    if (version == _noticeVersion) {
+      unreadCount = response['unread_count'] as int;
+    } else {
+      unreadCount = (unreadCount - changed).clamp(0, unreadCount);
+    }
+    _noticeVersion++;
+    notifyListeners();
   }
 
   Future<void> markAllRead() async {
@@ -464,6 +501,9 @@ class RoveController extends ChangeNotifier {
         break;
       case 'snapshot':
         task = Json.from(result['task'] as Map);
+        if (result['summary'] is Map && !archiveView) {
+          _summary(Json.from(result['summary'] as Map));
+        }
         _pendingItems.clear();
         final old = Map<String, ValueNotifier<Json>>.from(items);
         items.clear();
@@ -486,7 +526,13 @@ class RoveController extends ChangeNotifier {
         task?['trimmed'] = result['trimmed'];
         if (patch['type'] == 'item') {
           final item = Json.from(patch['item'] as Map), id = field(item, 'id');
-          if (items.containsKey(id)) {
+          if (items.containsKey(id) &&
+              items[id]!.value['kind'] != item['kind']) {
+            // The final native item can identify a streamed message as commentary.
+            _pendingItems.remove(id);
+            items[id]!.value = item;
+            structureChanged = true;
+          } else if (items.containsKey(id)) {
             _pendingItems[id] = item;
             _paint ??= Timer(const Duration(milliseconds: 33), _flush);
           } else {
@@ -496,7 +542,9 @@ class RoveController extends ChangeNotifier {
           }
         }
         if (patch['type'] == 'state' && task != null) {
-          task!.addAll(Json.from(patch['task'] as Map));
+          final summary = Json.from(patch['task'] as Map);
+          if (!archiveView) _summary(summary);
+          task!.addAll(summary);
           for (final key in [
             'requests',
             'turn_id',
@@ -592,23 +640,35 @@ class RoveController extends ChangeNotifier {
     notifyListeners();
     try {
       final fence = await core.apply({'type': 'fence'});
-      final path =
-          '/v1/tasks/${Uri.encodeComponent(id)}/${operation == 'decision' ? 'requests/${Uri.encodeComponent(requestId!)}/decisions' : operation}';
-      final payload = <String, dynamic>{...fence, ...data},
-          key = jsonEncode([path, payload]);
-      final prior = _attempts[path];
+      final path = switch (operation) {
+        'fresh' => '/v1/tasks',
+        'shared_tui' => '/v1/terminals',
+        _ =>
+          '/v1/tasks/${Uri.encodeComponent(id)}/${operation == 'decision' ? 'requests/${Uri.encodeComponent(requestId!)}/decisions' : operation}',
+      };
+      final payload = <String, dynamic>{
+            if (operation != 'fresh') ...fence,
+            ...data,
+          },
+          key = jsonEncode([id, fence, path, payload]);
+      final attempt = operation == 'fresh' || operation == 'shared_tui'
+          ? '$path:$id'
+          : path;
+      final prior = _attempts[attempt];
       final body = prior?.key == key
           ? prior!.body
           : <String, dynamic>{'command_id': commandId(), ...payload};
-      _attempts[path] = (key: key, body: body);
+      _attempts[attempt] = (key: key, body: body);
       if (_attempts.length > 32) _attempts.remove(_attempts.keys.first);
       final receipt = await transport.request(path, body: body);
-      _attempts.remove(path);
+      if (!const {'uncertain', 'dispatching'}.contains(receipt['status'])) {
+        _attempts.remove(attempt);
+      }
       operationStatus = switch (receipt['status']) {
         'native_resolved' => '原生请求已处理，可能在另一端完成',
         'native_accepted' =>
           operation == 'manage/compact' ? '已提交上下文压缩' : '原生端已接收',
-        'rejected' => '原生端已拒绝',
+        'rejected' => field(receipt, 'message', '原生端已拒绝'),
         _ => '原生端处理结果待确认',
       };
       if (!disposed &&

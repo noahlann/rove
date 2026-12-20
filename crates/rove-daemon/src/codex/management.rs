@@ -19,11 +19,15 @@ pub(super) fn catalog_model(model: &Value) -> Value {
         .flatten()
         .find_map(|tier| {
             let id = tier["id"].as_str()?;
-            let named_fast = tier["name"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("fast"));
+            let named_fast = tier["name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
             (matches!(id, "fast" | "priority") || named_fast).then_some(id)
         })
         .or_else(|| {
-            model["additionalSpeedTiers"].as_array()?.iter()
+            model["additionalSpeedTiers"]
+                .as_array()?
+                .iter()
                 .filter_map(Value::as_str)
                 .find(|id| matches!(*id, "fast" | "priority"))
         })
@@ -46,6 +50,7 @@ impl Actor {
             task.items.clear();
             task.requests.clear();
             task.turn_id = None;
+            task.error = None;
             task.history_cursor = None;
             task.trimmed = false;
             task.status = "idle".into();
@@ -115,8 +120,13 @@ impl Actor {
                 .await
             {
                 Ok(result) => {
-                    self.models = result["data"].as_array().into_iter().flatten().take(64)
-                        .map(catalog_model).collect();
+                    self.models = result["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(64)
+                        .map(catalog_model)
+                        .collect();
                     self.models_at = Some(tokio::time::Instant::now());
                 }
                 Err(message) => {
@@ -238,12 +248,23 @@ impl Actor {
             terminal_id: None,
         };
         let answer = if matches!(kind, "completed" | "failed" | "interrupted") {
-            self.answers.remove(id).filter(|(turn,_,_)| kind=="completed" && turn==native_id)
-        } else { None };
+            self.answers
+                .remove(id)
+                .filter(|(turn, _, _)| kind == "completed" && turn == native_id)
+        } else {
+            None
+        };
         let notice = self
             .store
-            .run(move |store| store.save_workbench_result(&task, &notice,
-                answer.as_ref().map(|(_,text,trimmed)|(text.as_str(), *trimmed))))
+            .run(move |store| {
+                store.save_workbench_result(
+                    &task,
+                    &notice,
+                    answer
+                        .as_ref()
+                        .map(|(_, text, trimmed)| (text.as_str(), *trimmed)),
+                )
+            })
             .await
             .map_err(|error| error.to_string())?;
         let frame = self.store.notification_frame(&notice);

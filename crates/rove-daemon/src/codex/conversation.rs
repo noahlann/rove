@@ -122,7 +122,8 @@ impl Actor {
                         result.push(json!({"type":"text","text":text}));
                     }
                 }
-                MessageInput::Image { file_id } | MessageInput::File { file_id }
+                MessageInput::Image { file_id }
+                | MessageInput::File { file_id }
                 | MessageInput::Audio { file_id } => {
                     let key = file_id.clone();
                     let file = self
@@ -140,9 +141,13 @@ impl Actor {
                         .map_err(|error| CodexError::Invalid(error.to_string()))?;
                     if matches!(part, MessageInput::Audio { .. }) {
                         if !self.shared || !self.audio_input || command.turn_id.is_some() {
-                            return Err(CodexError::Invalid("Native audio requires an enabled shared Codex and a new turn".into()));
+                            return Err(CodexError::Invalid(
+                                "Native audio requires an enabled shared Codex and a new turn"
+                                    .into(),
+                            ));
                         }
-                        let path = crate::voice::native_attachment(&path).await
+                        let path = crate::voice::native_attachment(&path)
+                            .await
                             .map_err(|e| CodexError::Invalid(e.to_string()))?;
                         result.push(json!({"type":"localAudio","path":path}));
                     } else if matches!(part, MessageInput::Image { .. }) {

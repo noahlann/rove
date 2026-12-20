@@ -164,9 +164,7 @@ pub(crate) async fn media(
         (workspace, relative.to_owned())
     } else {
         if !declared {
-            return Err(invalid(
-                "此图片不在工作区内，且当前会话没有对应的图片引用",
-            ));
+            return Err(invalid("此图片不在工作区内，且当前会话没有对应的图片引用"));
         }
         ("/".into(), path.trim_start_matches('/').into())
     };
@@ -643,21 +641,98 @@ pub(crate) struct Location {
     #[serde(default)]
     path: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryQuery {
+    workspace_id: Option<String>,
+    #[serde(default)]
+    path: String,
+}
+
+pub(crate) async fn directories(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<DirectoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !principal.control() {
+        return Err(failure(StatusCode::FORBIDDEN, "read_only", "需要控制权限"));
+    }
+    let permit = state
+        .files
+        .downloads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "file_busy",
+                "电脑正忙，请稍后重试",
+            )
+        })?;
+    let root = match query.workspace_id {
+        Some(id) => {
+            crate::codex::routes::engine(&state)?
+                .roots()
+                .await?
+                .into_iter()
+                .find(|w| w.id == id)
+                .ok_or_else(|| invalid("工作区已变化，请刷新"))?
+                .path
+        }
+        None => "/".to_owned(),
+    };
+    blocking(move || {
+        let _permit = permit;
+        directory_listing(&root, &query.path, true).map(Json)
+    })
+    .await
+}
+
+fn directory_listing(
+    root: &str,
+    relative: &str,
+    directories_only: bool,
+) -> Result<Value, ApiError> {
+    let directory = workspace_file(root, relative, true)?;
+    #[cfg(unix)]
+    let path = {
+        use std::os::fd::AsRawFd;
+        format!("/proc/self/fd/{}", directory.as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let path = String::new();
+    let mut entries = Vec::new();
+    let mut trimmed = false;
+    for (index, entry) in std::fs::read_dir(path).map_err(io)?.take(513).enumerate() {
+        if index == 512 {
+            trimmed = true;
+            break;
+        }
+        let entry = entry.map_err(io)?;
+        let kind = entry.file_type().map_err(io)?;
+        if directories_only {
+            if kind.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+                && !name.contains('\\')
+            {
+                entries.push(json!({"name": name}));
+            }
+        } else if kind.is_file() || kind.is_dir() {
+            let size = entry.metadata().map_err(io)?.len();
+            entries.push(json!({"name": entry.file_name().to_string_lossy(), "directory": kind.is_dir(), "size": size}));
+        }
+    }
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!({"path": relative, "items": entries, "truncated": trimmed}))
+}
+
 pub(crate) async fn browse(
     State(state): State<AppState>,
     Path(task): Path<String>,
     Query(input): Query<Location>,
 ) -> Result<Json<Value>, ApiError> {
     let root = task_root(&state, task).await?;
-    validate_relative(&input.path)?;
-    let value=blocking(move||{
-        let directory=workspace_file(&root,&input.path,true)?;
-        #[cfg(unix)]let path={use std::os::fd::AsRawFd;format!("/proc/self/fd/{}",directory.as_raw_fd())};
-        #[cfg(not(unix))]let path=String::new();
-        let mut entries=Vec::new();let mut trimmed=false;
-        for (index,entry) in std::fs::read_dir(path).map_err(io)?.take(513).enumerate(){let entry=entry.map_err(io)?;if index==512{trimmed=true;break;}let kind=entry.file_type().map_err(io)?;if !kind.is_file() && !kind.is_dir(){continue;}let metadata=entry.metadata().map_err(io)?;entries.push(json!({"name":entry.file_name().to_string_lossy(),"directory":kind.is_dir(),"size":metadata.len()}));}
-        entries.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));Ok(json!({"path":input.path,"items":entries,"truncated":trimmed}))
-    }).await?;
+    let value = blocking(move || directory_listing(&root, &input.path, false)).await?;
     Ok(Json(value))
 }
 const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -665,7 +740,10 @@ const PREVIEW_LIMIT: usize = 64 * 1024;
 fn workspace_relative<'a>(root: &str, path: &'a str) -> Result<&'a str, ApiError> {
     let source = FsPath::new(path);
     let relative = if source.is_absolute() {
-        source.strip_prefix(root).ok().and_then(FsPath::to_str)
+        source
+            .strip_prefix(root)
+            .ok()
+            .and_then(FsPath::to_str)
             .ok_or_else(|| invalid("文件不在当前工作区"))?
     } else {
         path
@@ -678,7 +756,9 @@ fn text_preview(root: &str, path: &str) -> Result<Value, ApiError> {
     let path = workspace_relative(root, path)?;
     let file = workspace_file(root, path, false)?;
     let mut bytes = Vec::with_capacity(PREVIEW_LIMIT + 1);
-    file.take((PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(io)?;
+    file.take((PREVIEW_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
     let truncated = bytes.len() > PREVIEW_LIMIT;
     bytes.truncate(PREVIEW_LIMIT);
     if bytes.contains(&0) {
@@ -686,8 +766,9 @@ fn text_preview(root: &str, path: &str) -> Result<Value, ApiError> {
     }
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
-        Err(error) if truncated && error.error_len().is_none() =>
-            std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| invalid("无效 UTF-8"))?,
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| invalid("无效 UTF-8"))?
+        }
         Err(_) => return Err(invalid("仅支持 UTF-8 文本预览")),
     };
     Ok(json!({"text":text,"truncated":truncated}))
@@ -698,13 +779,24 @@ pub(crate) async fn preview(
     Path(task): Path<String>,
     Query(input): Query<Location>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let permit = state.files.downloads.clone().try_acquire_owned()
-        .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "file_busy", "文件预览繁忙，请重试"))?;
+    let permit = state
+        .files
+        .downloads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "file_busy",
+                "文件预览繁忙，请重试",
+            )
+        })?;
     let root = task_root(&state, task).await?;
     let value = blocking(move || {
         let _permit = permit;
         text_preview(&root, &input.path)
-    }).await?;
+    })
+    .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)))
 }
 
@@ -1070,6 +1162,11 @@ mod tests {
         assert!(workspace_file(root, "../secret", false).is_err());
         assert!(workspace_file(root, "/etc/passwd", false).is_err());
         std::fs::write(directory.path().join("good"), b"inside").unwrap();
+        std::fs::create_dir(directory.path().join("project")).unwrap();
+        let page = directory_listing(root, "", true).unwrap();
+        assert_eq!(page["items"], json!([{"name":"project"}]));
+        assert!(directory_listing(root, "escape", true).is_err());
+        assert!(directory_listing(root, "project/..", true).is_err());
         assert_eq!(
             workspace_file(root, "good", false)
                 .unwrap()

@@ -240,7 +240,13 @@ class _TranscriptState extends State<Transcript> {
         ? null
         : () => _toggle(key, ids, history != null);
     if (ids.length > 1)
-      return MessageRow(c, ids, onToggle: toggle, expanded: open);
+      return MessageRow(
+        c,
+        history == null ? ids : ids.reversed.toList(),
+        history: history,
+        onToggle: toggle,
+        expanded: open,
+      );
     Widget message(Json item) => RichMessage(
       controller: c,
       item: item,
@@ -307,7 +313,20 @@ class _TranscriptState extends State<Transcript> {
       final grouped = ids.length > 1;
       final key = (grouped, ids.first);
       final anchor = _headers[key];
-      if (history != null || anchor == null) continue;
+      if (anchor == null) continue;
+      if (history != null) {
+        if (!grouped) continue;
+        // The historical slivers grow upwards from the live origin.
+        ordinary(start, i);
+        parts.addAll(
+          _sections([
+            for (final id in ids) [id],
+          ], history),
+        );
+        ordinary(i, i + 1);
+        start = i + 1;
+        continue;
+      }
       ordinary(start, i);
       final header = Material(
         color: Theme.of(context).scaffoldBackgroundColor,
@@ -342,24 +361,27 @@ class _TranscriptState extends State<Transcript> {
 
   @override
   Widget build(BuildContext context) {
-    final rows = messageRows(
-      c,
-      keepSingle: (id) =>
-          _headers.containsKey((false, id)) &&
-          !_headers.containsKey((true, id)),
-    );
+    bool keepSingle(String id) =>
+        _headers.containsKey((false, id)) && !_headers.containsKey((true, id));
+    final rows = messageRows(c, keepSingle: keepSingle);
     final history = <String, Json>{};
-    final older = <List<List<String>>>[];
-    for (final page in _pages) {
-      final ids = <List<String>>[];
-      for (final item in page.items.reversed) {
+    final older = List.generate(_pages.length, (_) => <List<String>>[]);
+    final pageOf = <String, int>{};
+    for (int i = 0; i < _pages.length; i++) {
+      for (final item in _pages[i].items.reversed) {
         final id = field(item, 'id');
         if (id.isEmpty || c.items.containsKey(id) || history.containsKey(id))
           continue;
         history[id] = item;
-        ids.add([id]);
+        pageOf[id] = i;
       }
-      older.add(ids);
+    }
+    for (final group in groupMessages(
+      history.keys,
+      (id) => history[id]!,
+      keepSingle: keepSingle,
+    )) {
+      older[pageOf[group.first]!].add(group);
     }
     _headers.removeWhere(
       (key, _) =>

@@ -222,8 +222,10 @@ pub fn start_maintenance(store: StoreHandle) -> anyhow::Result<tokio::task::Join
                             if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                                 continue;
                             }
-                            match crate::files::remove_artifact(store.root.join("artifacts").join(&id))
-                                .await
+                            match crate::files::remove_artifact(
+                                store.root.join("artifacts").join(&id),
+                            )
+                            .await
                             {
                                 Ok(()) => {
                                     let _ = store

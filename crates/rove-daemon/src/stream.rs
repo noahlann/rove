@@ -103,17 +103,13 @@ fn upgrade_mode(
             "Service is shutting down",
         ));
     }
-    let permit = state
-        .handshakes
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded",
-                "Too many pending WebSocket handshakes",
-            )
-        })?;
+    let permit = state.handshakes.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "Too many pending WebSocket handshakes",
+        )
+    })?;
     Ok(ws
         .max_message_size(4096)
         .max_frame_size(4096)

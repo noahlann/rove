@@ -577,6 +577,7 @@ mod tests {
             10
         );
         let task = TaskView {
+            subagent: None,
             history_generation: String::new(),
             id: "native-thread".into(),
             runtime_epoch: "epoch".into(),

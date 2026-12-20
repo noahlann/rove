@@ -1,7 +1,7 @@
 name: rove
 description: HarmonyOS-first remote surface for computer CLI agents.
 publish_to: none
-version: 1.0.3+1000003
+version: 1.0.4+1000004
 environment:
   sdk: '>=3.9.2 <4.0.0'
   flutter: '>=3.35.0'

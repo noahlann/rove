@@ -7,8 +7,8 @@ pub const MAX_OUTPUT_CHUNK: usize = 8 * 1024;
 pub const OUTPUT_WINDOW_BYTES: usize = 64 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024;
 
-pub mod workbench;
 pub mod client;
+pub mod workbench;
 
 pub mod sequence {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};

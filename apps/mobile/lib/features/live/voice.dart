@@ -100,6 +100,7 @@ typedef VoiceChoice = ({
   String text,
   Uint8List? audio,
   bool talk,
+  bool submit,
   bool keyboard,
 });
 
@@ -107,22 +108,26 @@ Future<VoiceChoice?> voiceInput(
   BuildContext context,
   RoveController c, {
   bool? talk,
+  bool canSubmit = false,
   required bool Function() valid,
 }) => showModalBottomSheet<VoiceChoice>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
-  builder: (_) => _VoiceSheet(client: c, talk: talk, valid: valid),
+  builder: (_) =>
+      _VoiceSheet(client: c, talk: talk, valid: valid, canSubmit: canSubmit),
 );
 
 class _VoiceSheet extends StatefulWidget {
   const _VoiceSheet({
     required this.client,
     required this.talk,
+    required this.canSubmit,
     required this.valid,
   });
   final RoveController client;
   final bool? talk;
+  final bool canSubmit;
   final bool Function() valid;
   @override
   State<_VoiceSheet> createState() => _VoiceSheetState();
@@ -353,12 +358,20 @@ class _VoiceSheetState extends State<_VoiceSheet> with WidgetsBindingObserver {
     }
   }
 
-  void _accept({bool original = false, bool keyboard = false}) {
+  bool _accepted = false;
+  void _accept({
+    bool original = false,
+    bool keyboard = false,
+    bool submit = false,
+  }) {
     if (!live) return;
+    _accepted = true;
+    _channel.setMethodCallHandler(null);
     Navigator.pop(context, (
       text: original || keyboard ? '' : text,
       audio: original ? audio : null,
       talk: talk,
+      submit: submit,
       keyboard: keyboard,
     ));
   }
@@ -368,7 +381,7 @@ class _VoiceSheetState extends State<_VoiceSheet> with WidgetsBindingObserver {
     timer?.cancel();
     c.removeListener(_guard);
     WidgetsBinding.instance.removeObserver(this);
-    _channel.setMethodCallHandler(null);
+    if (!_accepted) _channel.setMethodCallHandler(null);
     unawaited(_cancel(id));
     super.dispose();
   }
@@ -441,6 +454,18 @@ class _VoiceSheetState extends State<_VoiceSheet> with WidgetsBindingObserver {
                 selected: {talk},
                 onSelectionChanged: (s) => setState(() => talk = s.first),
               ),
+            if (widget.talk != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(
+                  !talk
+                      ? '听写只插入文字，由你编辑后发送。'
+                      : widget.canSubmit
+                      ? '确认发送后，留在本页听取本轮答复，最多朗读 400 字。'
+                      : '先合并到草稿，确认发送后朗读本轮答复，最多 400 字。',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
             const SizedBox(height: 12),
             if (recording) LinearProgressIndicator(value: seconds / 60),
             if (!review && !recording) const LinearProgressIndicator(),
@@ -511,6 +536,14 @@ class _VoiceSheetState extends State<_VoiceSheet> with WidgetsBindingObserver {
                 onPressed: _finish,
                 icon: const Icon(Icons.stop_rounded),
                 label: const Text('结束录音'),
+              ),
+            if (review && widget.valid() && talk && widget.canSubmit)
+              FilledButton.icon(
+                onPressed: text.trim().isEmpty
+                    ? null
+                    : () => _accept(submit: true),
+                icon: const Icon(Icons.record_voice_over_outlined),
+                label: const Text('发送并朗读'),
               ),
             if (review && widget.valid())
               Row(

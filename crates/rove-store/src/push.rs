@@ -31,7 +31,9 @@ mod tests {
             store
                 .exchange_ticket(device, device, device, device, 1)
                 .unwrap();
-            store.set_push(device, Some((device, b"sealed")), None).unwrap();
+            store
+                .set_push(device, Some((device, b"sealed")), None)
+                .unwrap();
         }
         let mut input = json!({"provider":"claude","native_session_id":"s","native_event_id":"native-1","kind":"permission_requested","occurred_at_ms":10,"context":{"message":"private"}});
         let n = store.save_hook("key", "e1", &input, 10).unwrap().unwrap();
@@ -48,7 +50,9 @@ mod tests {
         store.finish_push(&a, Some("503"), true, false, 12).unwrap();
         store.finish_push(&b, None, false, false, 12).unwrap();
         assert!(store.claim_push(5011).unwrap().is_none());
-        store.save_setting("notification_preferences", r#"{"notify_sound":false}"#).unwrap();
+        store
+            .save_setting("notification_preferences", r#"{"notify_sound":false}"#)
+            .unwrap();
         let again = store.claim_push(5012).unwrap().unwrap();
         assert!(!again.sound);
         assert_eq!((again.device.as_str(), again.attempt), ("alice", 2));
@@ -143,7 +147,8 @@ impl Store {
     pub fn push_preview(&self, device: &str) -> Result<bool, StoreError> {
         Ok(self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM push_targets WHERE device=?1 AND preview=1)",
-            [device], |r| r.get(0),
+            [device],
+            |r| r.get(0),
         )?)
     }
 
@@ -169,7 +174,10 @@ impl Store {
             tx.execute("INSERT INTO push_targets(device,fingerprint,ciphertext) VALUES (?1,?2,?3)
               ON CONFLICT(device) DO UPDATE SET fingerprint=excluded.fingerprint,ciphertext=excluded.ciphertext",params![device,fingerprint,ciphertext])?;
             if let Some(value) = preview {
-                tx.execute("UPDATE push_targets SET preview=?2 WHERE device=?1", params![device,value])?;
+                tx.execute(
+                    "UPDATE push_targets SET preview=?2 WHERE device=?1",
+                    params![device, value],
+                )?;
             }
         } else {
             tx.execute("DELETE FROM push_targets WHERE device=?1", [device])?;
@@ -190,12 +198,22 @@ impl Store {
             key.to_owned()
         };
         let mut value = serde_json::to_value(self.notification(&id)?)?;
-        if value["kind"] == "completed" {
-            if let Some((text, truncated)) = self.connection.query_row(
-                "SELECT answer,truncated FROM notice_answers WHERE id=?1", [&id],
-                |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?))
-            ).optional()? {
-                value["answer"] = json!(text);
+        if value["kind"] == "completed" || value["kind"] == "failed" {
+            if let Some((text, truncated)) = self
+                .connection
+                .query_row(
+                    "SELECT answer,truncated FROM notice_answers WHERE id=?1",
+                    [&id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?
+            {
+                let field = if value["kind"] == "failed" {
+                    "error"
+                } else {
+                    "answer"
+                };
+                value[field] = json!(text);
                 value["truncated"] = json!(truncated);
             }
         }
@@ -252,13 +270,16 @@ impl Store {
                     preview:r.get(10)?,provider:r.get(11)?,workspace:r.get(12)?,summary:r.get(13)?,
                     sound:prefs["notify_sound"] != false
                 },r.get::<_,String>(8)?,r.get::<_,bool>(9)?))).optional()?;
-            let Some((item, status, read)) = row else { break };
+            let Some((item, status, read)) = row else {
+                break;
+            };
             let pref = if status == "open" {
                 "notify_waiting"
             } else {
                 "notify_finished"
             };
-            if read || item.expires <= now
+            if read
+                || item.expires <= now
                 || item.attempt > 5
                 || matches!(status.as_str(), "obsolete" | "resolved")
                 || prefs[pref] == false

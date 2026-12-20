@@ -96,20 +96,30 @@ async fn sandbox_images_require_observed_assistant_markdown_in_this_history() {
         "![invalid](sandbox:/mnt/data/%2E%2E/secret.png)\n",
         "/mnt/data/demo/not-linked.png"
     );
-    actor.native_message(json!({"method":"item/completed","params":{
-        "threadId":id,"item":{"type":"agentMessage","id":"answer","text":text}
-    }})).await.unwrap();
-    actor.native_message(json!({"method":"item/completed","params":{
-        "threadId":id,"item":{"type":"userMessage","id":"input","content":[
-            {"type":"text","text":"![untrusted](sandbox:/mnt/data/demo/input.png)"}
-        ]}
-    }})).await.unwrap();
+    actor
+        .native_message(json!({"method":"item/completed","params":{
+            "threadId":id,"item":{"type":"agentMessage","id":"answer","text":text}
+        }}))
+        .await
+        .unwrap();
+    actor
+        .native_message(json!({"method":"item/completed","params":{
+            "threadId":id,"item":{"type":"userMessage","id":"input","content":[
+                {"type":"text","text":"![untrusted](sandbox:/mnt/data/demo/input.png)"}
+            ]}
+        }}))
+        .await
+        .unwrap();
     let target = "/mnt/data/demo/test image.png";
     assert!(actor.media_scope(id, target).unwrap().1);
     assert!(actor.media_scope(id, "/mnt/data/demo/other.jpg").unwrap().1);
     for path in [
-        "/mnt/data/demo/code.png", "/mnt/data/demo/input.png", "/mnt/data/demo/not-linked.png",
-        "/mnt/data/demo/unknown.png", "/tmp/other.png", "/mnt/data/../secret.png",
+        "/mnt/data/demo/code.png",
+        "/mnt/data/demo/input.png",
+        "/mnt/data/demo/not-linked.png",
+        "/mnt/data/demo/unknown.png",
+        "/tmp/other.png",
+        "/mnt/data/../secret.png",
     ] {
         assert!(!actor.media_scope(id, path).unwrap().1);
     }
@@ -122,19 +132,59 @@ async fn thread_usage_is_a_snapshot_not_an_increment() {
     let dir = tempfile::tempdir().unwrap();
     let mut actor = actor(dir.path().join("usage.db")).await;
     created(&mut actor).await;
-    let counts = |input: u64| json!({
-        "inputTokens": input, "cachedInputTokens": 3,
-        "outputTokens": 5, "reasoningOutputTokens": 2, "totalTokens": input + 5
-    });
+    let counts = |input: u64| {
+        json!({
+            "inputTokens": input, "cachedInputTokens": 3,
+            "outputTokens": 5, "reasoningOutputTokens": 2, "totalTokens": input + 5
+        })
+    };
     let usage = json!({"total":counts(200),"last":counts(12),"modelContextWindow":4096});
     for value in [usage.clone(), usage.clone(), json!({"total":{}})] {
-        actor.native_message(json!({
-            "method":"thread/tokenUsage/updated",
-            "params":{"threadId":"native-1","turnId":"turn","tokenUsage":value}
-        })).await.unwrap();
+        actor
+            .native_message(json!({
+                "method":"thread/tokenUsage/updated",
+                "params":{"threadId":"native-1","turnId":"turn","tokenUsage":value}
+            }))
+            .await
+            .unwrap();
     }
     let snapshot = serde_json::to_value(&actor.tasks["native-1"]).unwrap();
     assert_eq!(snapshot["token_usage"], usage);
+}
+
+#[tokio::test]
+async fn failure_survives_empty_completion_and_idle_until_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut actor = actor(dir.path().join("errors.db")).await;
+    created(&mut actor).await;
+    for (method, mut params) in [
+        ("turn/started", json!({"turn":{"id":"t1"}})),
+        (
+            "error",
+            json!({"turnId":"t1","error":{"message":"timeout","additionalDetails":"retry exhausted"}}),
+        ),
+        (
+            "turn/completed",
+            json!({"turn":{"id":"t1","status":"failed"}}),
+        ),
+        ("thread/status/changed", json!({"status":{"type":"idle"}})),
+    ] {
+        params["threadId"] = json!("native-1");
+        actor
+            .native_message(json!({"method":method,"params":params}))
+            .await
+            .unwrap();
+    }
+    let task = &actor.tasks["native-1"];
+    assert_eq!(task.status, "failed");
+    assert_eq!(task.error.as_deref(), Some("timeout\nretry exhausted"));
+    actor
+        .native_message(
+            json!({"method":"turn/started","params":{"threadId":"native-1","turn":{"id":"t2"}}}),
+        )
+        .await
+        .unwrap();
+    assert!(actor.tasks["native-1"].error.is_none());
 }
 
 #[tokio::test]
@@ -142,25 +192,36 @@ async fn notification_answers_are_immutable_and_turn_scoped() {
     let dir = tempfile::tempdir().unwrap();
     let mut actor = actor(dir.path().join("answers.db")).await;
     created(&mut actor).await;
-    for (turn, text, phase) in [("t1","[P]\n**第一轮**","final_answer"), ("t2","第二轮","final_answer"), ("t3","进度","commentary")] {
+    for (turn, text, phase) in [
+        ("t1", "[P]\n**第一轮**", "final_answer"),
+        ("t2", "第二轮", "final_answer"),
+        ("t3", "进度", "commentary"),
+    ] {
         actor.native_message(json!({"method":"turn/started","params":{"threadId":"native-1","turn":{"id":turn}}})).await.unwrap();
         actor.native_message(json!({"method":"item/completed","params":{"threadId":"native-1","turnId":turn,"item":{"type":"agentMessage","id":turn,"phase":phase,"text":text}}})).await.unwrap();
         actor.native_message(json!({"method":"turn/completed","params":{"threadId":"native-1","turn":{"id":turn,"status":"completed"}}})).await.unwrap();
     }
-    actor.store.run(|s| {
-        let page=s.notifications(i64::MAX,"")?;
-        assert_eq!(page.len(),3);
-        for notice in page {
-            let current=s.notice_detail(&notice.id,false)?;
-            match current["turn_id"].as_str().unwrap() {
-                "t1"=> {assert_eq!(notice.summary.as_deref(),Some("第一轮"));assert_eq!(current["answer"],"[P]\n**第一轮**");}
-                "t2"=>assert_eq!(current["answer"],"第二轮"),
-                "t3"=>assert!(current.get("answer").is_none()),
-                _=>panic!("unexpected turn")
+    actor
+        .store
+        .run(|s| {
+            let page = s.notifications(i64::MAX, "")?;
+            assert_eq!(page.len(), 3);
+            for notice in page {
+                let current = s.notice_detail(&notice.id, false)?;
+                match current["turn_id"].as_str().unwrap() {
+                    "t1" => {
+                        assert_eq!(notice.summary.as_deref(), Some("第一轮"));
+                        assert_eq!(current["answer"], "[P]\n**第一轮**");
+                    }
+                    "t2" => assert_eq!(current["answer"], "第二轮"),
+                    "t3" => assert!(current.get("answer").is_none()),
+                    _ => panic!("unexpected turn"),
+                }
             }
-        }
-        Ok(())
-    }).await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -171,28 +232,61 @@ async fn audio_is_scoped_validated_and_explicitly_enabled() {
     created(&mut actor).await;
     let source = crate::files::native_image(&actor.store, "native-1", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").await.unwrap();
     let id = source.strip_prefix("artifact:").unwrap().to_owned();
-    let path = crate::files::Files::new(directory.path().into()).path(&id).unwrap();
+    let path = crate::files::Files::new(directory.path().into())
+        .path(&id)
+        .unwrap();
     let mut input = command("voice");
     input.text = None;
-    input.input = vec![MessageInput::Audio { file_id: id.clone() }];
+    input.input = vec![MessageInput::Audio {
+        file_id: id.clone(),
+    }];
     actor.shared = true;
     actor.audio_input = true;
-    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    assert!(
+        actor
+            .message_input(Some("native-1"), "message", &input)
+            .await
+            .is_err()
+    );
     let pcm = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
     std::fs::write(&path, pcm).unwrap();
     actor.audio_input = false;
-    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    assert!(
+        actor
+            .message_input(Some("native-1"), "message", &input)
+            .await
+            .is_err()
+    );
     actor.audio_input = true;
-    assert!(actor.message_input(Some("other"), "message", &input).await.is_err());
-    let message = actor.message_input(Some("native-1"), "message", &input).await.unwrap();
+    assert!(
+        actor
+            .message_input(Some("other"), "message", &input)
+            .await
+            .is_err()
+    );
+    let message = actor
+        .message_input(Some("native-1"), "message", &input)
+        .await
+        .unwrap();
     let wav = path.with_extension("wav");
     assert_eq!(message, vec![json!({"type":"localAudio","path":wav})]);
-    assert_eq!(std::fs::read(&wav).unwrap(),pcm);
-    assert_eq!(std::fs::read(&path).unwrap(),pcm);
+    assert_eq!(std::fs::read(&wav).unwrap(), pcm);
+    assert_eq!(std::fs::read(&path).unwrap(), pcm);
     #[cfg(unix)]
-    assert_eq!(actor.message_input(Some("native-1"), "message", &input).await.unwrap(),message);
+    assert_eq!(
+        actor
+            .message_input(Some("native-1"), "message", &input)
+            .await
+            .unwrap(),
+        message
+    );
     input.turn_id = Some("steer".into());
-    assert!(actor.message_input(Some("native-1"), "message", &input).await.is_err());
+    assert!(
+        actor
+            .message_input(Some("native-1"), "message", &input)
+            .await
+            .is_err()
+    );
     crate::files::remove_artifact(path.clone()).await.unwrap();
     assert!(!path.exists() && !wav.exists());
     crate::files::remove_artifact(path).await.unwrap();
@@ -276,41 +370,56 @@ async fn desktop_question_reply_closes_the_live_bar_and_stays_closed_on_replay()
     created(&mut actor).await;
     actor.shared = true;
     let id = "native-1";
-    actor.native_message(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"live"}}})).await.unwrap();
-    let question = json!({"type":"agentMessage","id":"call","questions":[{"title":"[P]\nEthan，确认？"}]});
-    let reply = |call:&str, title:&str| {
-        let key = json!(["request_user_input_async",call,0]).to_string();
+    actor
+        .native_message(
+            json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"live"}}}),
+        )
+        .await
+        .unwrap();
+    let question =
+        json!({"type":"agentMessage","id":"call","questions":[{"title":"[P]\nEthan，确认？"}]});
+    let reply = |call: &str, title: &str| {
+        let key = json!(["request_user_input_async", call, 0]).to_string();
         let body = json!([{"questionItemId":key,"question":title,"answer":"确认"}]);
         json!({"type":"userMessage","id":"reply","content":[{"type":"text","text":
             format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")}]})
     };
-    let answer = reply("call","[P] Ethan，确认？");
-    actor.async_input(id,"live",&question).await.unwrap();
-    actor.async_input(id,"older",&answer).await.unwrap();
-    actor.async_input(id,"live",&reply("different","[P] Ethan，确认？")).await.unwrap();
-    actor.async_input(id,"live",&reply("call","[P] Ethan，取消？")).await.unwrap();
-    assert_eq!(actor.tasks[id].requests.len(),1);
-    let mut updates=actor.updates.subscribe();
-    actor.native_message(json!({"method":"item/completed","params":{
-        "threadId":id, "turnId":"live","item":answer
-    }})).await.unwrap();
+    let answer = reply("call", "[P] Ethan，确认？");
+    actor.async_input(id, "live", &question).await.unwrap();
+    actor.async_input(id, "older", &answer).await.unwrap();
+    actor
+        .async_input(id, "live", &reply("different", "[P] Ethan，确认？"))
+        .await
+        .unwrap();
+    actor
+        .async_input(id, "live", &reply("call", "[P] Ethan，取消？"))
+        .await
+        .unwrap();
+    assert_eq!(actor.tasks[id].requests.len(), 1);
+    let mut updates = actor.updates.subscribe();
+    actor
+        .native_message(json!({"method":"item/completed","params":{
+            "threadId":id, "turnId":"live","item":answer
+        }}))
+        .await
+        .unwrap();
     assert!(actor.tasks[id].requests.is_empty());
-    let mut closed=false;
-    let mut resolved=false;
-    while let Ok(update)=updates.try_recv() {
-        let frame:Value=serde_json::from_str(&update.frame).unwrap();
-        closed |= frame["event"]["type"]=="state" && frame["event"]["requests"]==json!([]);
-        resolved |= frame["notification"]["status"]=="resolved";
+    let mut closed = false;
+    let mut resolved = false;
+    while let Ok(update) = updates.try_recv() {
+        let frame: Value = serde_json::from_str(&update.frame).unwrap();
+        closed |= frame["event"]["type"] == "state" && frame["event"]["requests"] == json!([]);
+        resolved |= frame["notification"]["status"] == "resolved";
     }
     assert!(closed && resolved);
-    let page=json!({"data":[
+    let page = json!({"data":[
         {"turnId":"live","completedAtMs":1,"item":question},
         {"turnId":"live","completedAtMs":2,"item":answer}
     ]});
-    actor.restore_questions(id,"live",&page).await.unwrap();
+    actor.restore_questions(id, "live", &page).await.unwrap();
     assert!(actor.tasks[id].requests.is_empty());
-    actor.async_input(id,"live",&question).await.unwrap();
-    actor.restore_questions(id,"live",&page).await.unwrap();
+    actor.async_input(id, "live", &question).await.unwrap();
+    actor.restore_questions(id, "live", &page).await.unwrap();
     assert!(actor.tasks[id].requests.is_empty());
 }
 
@@ -321,37 +430,81 @@ async fn async_questions_restore_partial_answers_and_steer_only_the_active_turn(
     created(&mut actor).await;
     actor.shared = true;
     let id = "native-1";
-    actor.native_message(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"t"}}})).await.unwrap();
-    let item=json!({"type":"agentMessage","id":"call","text":"请选择","questions":[
+    actor
+        .native_message(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"t"}}}))
+        .await
+        .unwrap();
+    let item = json!({"type":"agentMessage","id":"call","text":"请选择","questions":[
         {"title":"first","options":["a","b"]},{"title":"second","options":["x","y"]}
     ]});
-    let event=json!({"method":"item/completed","params":{"threadId":id,"turnId":"t","item":item}});
+    let event =
+        json!({"method":"item/completed","params":{"threadId":id,"turnId":"t","item":item}});
     actor.native_message(event.clone()).await.unwrap();
     actor.native_message(event).await.unwrap();
-    assert_eq!(actor.tasks[id].requests.len(),1);
-    let key=json!(["request_user_input_async","call",0]).to_string();
-    let reply=json!([{"question":"first","answer":"a","questionItemId":key}]);
-    let msg=json!({"type":"userMessage","id":"user","content":[{"type":"text","text":format!("<send_user_message_question_reply>\n{reply}\n</send_user_message_question_reply>")}]});
-    actor.native_message(json!({"method":"item/completed","params":{"threadId":id,"turnId":"t","item":msg}})).await.unwrap();
-    assert_eq!(actor.tasks[id].requests[0].questions.as_array().unwrap().len(),1);
+    assert_eq!(actor.tasks[id].requests.len(), 1);
+    let key = json!(["request_user_input_async", "call", 0]).to_string();
+    let reply = json!([{"question":"first","answer":"a","questionItemId":key}]);
+    let msg = json!({"type":"userMessage","id":"user","content":[{"type":"text","text":format!("<send_user_message_question_reply>\n{reply}\n</send_user_message_question_reply>")}]});
+    actor
+        .native_message(
+            json!({"method":"item/completed","params":{"threadId":id,"turnId":"t","item":msg}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        actor.tasks[id].requests[0]
+            .questions
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     actor.tasks.get_mut(id).unwrap().requests.clear();
     actor.restore_questions(id,"t",&json!({"data":[
         {"item":msg,"completedAtMs":2,"turnId":"t"},{"item":item,"completedAtMs":1,"turnId":"t"}
     ]})).await.unwrap();
-    let second=json!(["request_user_input_async","call",1]).to_string();
-    let request=actor.tasks[id].requests[0].clone();
-    assert_eq!(request.questions[0]["id"],second);
-    let mut input=command("reply");
-    input.answers=Some(json!({(second.clone()):{"answers":["x"]}}));
-    let Begin::Request{id:rpc,message,pending}=actor.begin(Some(id.into()),Some(request.id.clone()),"decision",&input).await.unwrap() else {panic!()};
-    assert_eq!(message["method"],"turn/steer");
-    assert_eq!(message["params"]["expectedTurnId"],"t");
-    assert_eq!(super::questions::replies(&json!({"type":"userMessage","content":message["params"]["input"]}))[0]["questionItemId"],second);
-    actor.pending.insert(rpc.clone(),*pending);
-    actor.native_message(json!({"id":rpc,"result":{}})).await.unwrap();
+    let second = json!(["request_user_input_async", "call", 1]).to_string();
+    let request = actor.tasks[id].requests[0].clone();
+    assert_eq!(request.questions[0]["id"], second);
+    let mut input = command("reply");
+    input.answers = Some(json!({(second.clone()):{"answers":["x"]}}));
+    let Begin::Request {
+        id: rpc,
+        message,
+        pending,
+    } = actor
+        .begin(
+            Some(id.into()),
+            Some(request.id.clone()),
+            "decision",
+            &input,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(message["method"], "turn/steer");
+    assert_eq!(message["params"]["expectedTurnId"], "t");
+    assert_eq!(
+        super::questions::replies(
+            &json!({"type":"userMessage","content":message["params"]["input"]})
+        )[0]["questionItemId"],
+        second
+    );
+    actor.pending.insert(rpc.clone(), *pending);
+    actor
+        .native_message(json!({"id":rpc,"result":{}}))
+        .await
+        .unwrap();
     assert!(actor.tasks[id].requests.is_empty());
-    input.command_id="late".into();
-    assert!(actor.begin(Some(id.into()),Some(request.id),"decision",&input).await.is_err());
+    input.command_id = "late".into();
+    assert!(
+        actor
+            .begin(Some(id.into()), Some(request.id), "decision", &input)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -366,56 +519,110 @@ async fn astra_uses_advertised_effort_and_fast_tier_with_explicit_clear() {
     }));
     assert_eq!(catalog["efforts"][0]["reasoningEffort"], "persistant");
     assert_eq!(catalog["fast_tier"], "priority");
-    assert_eq!(management::catalog_model(&json!({"additionalSpeedTiers":["fast"]}))["fast_tier"],"fast");
+    assert_eq!(
+        management::catalog_model(&json!({"additionalSpeedTiers":["fast"]}))["fast_tier"],
+        "fast"
+    );
     let mut create = command("astra-new");
     create.model = Some(model.into());
     create.effort = Some("persistant".into());
     create.fast = Some(true);
-    assert!(actor.begin(None,None,"create",&create).await.is_err());
+    assert!(actor.begin(None, None, "create", &create).await.is_err());
     actor.models.push(catalog);
-    let Begin::Request { id, message, pending } = actor.begin(None,None,"create",&create).await.unwrap()
-        else { panic!("expected thread/start") };
-    assert_eq!(message["params"]["config"]["model_reasoning_effort"], "persistant");
+    let Begin::Request {
+        id,
+        message,
+        pending,
+    } = actor.begin(None, None, "create", &create).await.unwrap()
+    else {
+        panic!("expected thread/start")
+    };
+    assert_eq!(
+        message["params"]["config"]["model_reasoning_effort"],
+        "persistant"
+    );
     assert_eq!(message["params"]["serviceTier"], "priority");
     actor.pending.insert(id.clone(), *pending);
-    actor.native_message(json!({"id":id,"result":{"thread":{"id":"native-1"},"model":model,
-        "reasoningEffort":"persistant","serviceTier":"priority"}})).await.unwrap();
-    assert_eq!(actor.tasks["native-1"].service_tier.as_deref(), Some("priority"));
+    actor
+        .native_message(
+            json!({"id":id,"result":{"thread":{"id":"native-1"},"model":model,
+        "reasoningEffort":"persistant","serviceTier":"priority"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        actor.tasks["native-1"].service_tier.as_deref(),
+        Some("priority")
+    );
     actor.shared = true;
     let task = Some("native-1".to_owned());
     let mut change = command("astra-off");
     change.fast = Some(false);
-    let Begin::Request { id, message, pending } = actor.begin(task.clone(), None, "settings", &change).await.unwrap()
-        else { panic!("expected settings") };
-    assert_eq!(message["params"].get("serviceTier"),Some(&Value::Null));
+    let Begin::Request {
+        id,
+        message,
+        pending,
+    } = actor
+        .begin(task.clone(), None, "settings", &change)
+        .await
+        .unwrap()
+    else {
+        panic!("expected settings")
+    };
+    assert_eq!(message["params"].get("serviceTier"), Some(&Value::Null));
     actor.pending.insert(id.clone(), *pending);
-    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
     assert!(actor.tasks["native-1"].service_tier.is_none());
     change.command_id = "astra-on".into();
     change.fast = Some(true);
     change.effort = Some("persistant".into());
-    let Begin::Request { id, message, pending } = actor.begin(task.clone(),None,"settings",&change).await.unwrap()
-        else { panic!("expected settings") };
+    let Begin::Request {
+        id,
+        message,
+        pending,
+    } = actor
+        .begin(task.clone(), None, "settings", &change)
+        .await
+        .unwrap()
+    else {
+        panic!("expected settings")
+    };
     assert_eq!(message["params"]["effort"], "persistant");
     assert_eq!(message["params"]["serviceTier"], "priority");
     actor.pending.insert(id.clone(), *pending);
-    actor.native_message(json!({"method":"thread/settings/updated","params":{"threadId":"native-1",
-        "threadSettings":{"model":model,"effort":"extended","serviceTier":null}}})).await.unwrap();
-    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    actor
+        .native_message(
+            json!({"method":"thread/settings/updated","params":{"threadId":"native-1",
+        "threadSettings":{"model":model,"effort":"extended","serviceTier":null}}}),
+        )
+        .await
+        .unwrap();
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
     assert_eq!(actor.tasks["native-1"].effort.as_deref(), Some("extended"));
     assert!(actor.tasks["native-1"].service_tier.is_none());
     change.command_id = "astra-turn".into();
-    let Begin::Request { message, .. } = actor.begin(task.clone(),None,"message",&change).await.unwrap()
-        else { panic!("expected turn") };
-    assert_eq!(message["params"]["effort"],"persistant");
-    assert_eq!(message["params"]["serviceTier"],"priority");
+    let Begin::Request { message, .. } = actor
+        .begin(task.clone(), None, "message", &change)
+        .await
+        .unwrap()
+    else {
+        panic!("expected turn")
+    };
+    assert_eq!(message["params"]["effort"], "persistant");
+    assert_eq!(message["params"]["serviceTier"], "priority");
     let mut steer = command("invalid-steer");
     steer.fast = Some(false);
     steer.turn_id = Some("turn".into());
     let active = actor.tasks.get_mut("native-1").unwrap();
     active.turn_id = steer.turn_id.clone();
     active.status = "running".into();
-    assert!(actor.begin(task,None,"message",&steer).await.is_err());
+    assert!(actor.begin(task, None, "message", &steer).await.is_err());
 }
 
 #[tokio::test]
@@ -429,22 +636,36 @@ async fn settings_can_change_during_execution_without_overwriting_a_later_deskto
     change.model = Some("alternate".into());
     change.effort = Some("high".into());
     change.collaboration_mode = Some("plan".into());
-    let Begin::Request { id, message, pending } = actor
+    let Begin::Request {
+        id,
+        message,
+        pending,
+    } = actor
         .begin(Some("native-1".into()), None, "settings", &change)
-        .await.unwrap() else { panic!("settings RPC expected") };
+        .await
+        .unwrap()
+    else {
+        panic!("settings RPC expected")
+    };
     assert_eq!(message["method"], "thread/settings/update");
-    assert_eq!(message["params"]["collaborationMode"]["settings"]["reasoning_effort"], "high");
+    assert_eq!(
+        message["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+        "high"
+    );
     assert_eq!(message["params"]["model"], "alternate");
     actor.pending.insert(id.clone(), *pending);
     actor.native_message(json!({"method":"thread/settings/updated","params":{"threadId":"native-1",
         "threadSettings":{"model":"desktop","effort":"low","collaborationMode":{"mode":"default"}}}})).await.unwrap();
-    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
     let task = &actor.tasks["native-1"];
-    assert_eq!(task.model,"desktop");
-    assert_eq!(task.effort.as_deref(),Some("low"));
-    assert_eq!(task.collaboration_mode.as_deref(),Some("default"));
-    assert_eq!(task.turn_id.as_deref(),Some("active"));
-    assert_eq!(task.status,"running");
+    assert_eq!(task.model, "desktop");
+    assert_eq!(task.effort.as_deref(), Some("low"));
+    assert_eq!(task.collaboration_mode.as_deref(), Some("default"));
+    assert_eq!(task.turn_id.as_deref(), Some("active"));
+    assert_eq!(task.status, "running");
 }
 
 #[tokio::test]
@@ -475,8 +696,14 @@ async fn compact_is_fenced_native_and_does_not_replace_history() {
         Err(CodexError::Conflict(_))
     ));
     actor.tasks.get_mut("native-1").unwrap().status = "idle".into();
-    let Begin::Request { id, pending, message } =
-        actor.begin(task.clone(), None, "compact", &compact).await.unwrap()
+    let Begin::Request {
+        id,
+        pending,
+        message,
+    } = actor
+        .begin(task.clone(), None, "compact", &compact)
+        .await
+        .unwrap()
     else {
         panic!("expected native compaction")
     };
@@ -493,7 +720,10 @@ async fn compact_is_fenced_native_and_does_not_replace_history() {
         actor.begin(task.clone(), None, "compact", &other).await,
         Err(CodexError::Conflict(_))
     ));
-    actor.native_message(json!({"id":id,"result":{}})).await.unwrap();
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
     assert!(matches!(
         actor.begin(task, None, "compact", &compact).await,
         Ok(Begin::Existing(receipt)) if receipt.status == "native_accepted"
@@ -806,10 +1036,28 @@ async fn shared_socket_attaches_without_starting_an_engine_and_history_stays_rea
     actor.hydrate("native-past", &mut native).await.unwrap();
     assert_eq!(actor.tasks["native-past"].origin, "history");
     assert_eq!(actor.tasks["native-past"].status, "offline");
-    assert!(!actor.media_scope("native-live", "/mnt/data/old.png").unwrap().1);
-    actor.history_items("native-live", Some("older-page".into()), &mut native).await.unwrap();
-    assert!(actor.media_scope("native-live", "/mnt/data/old.png").unwrap().1);
-    assert!(!actor.media_scope("native-past", "/mnt/data/old.png").unwrap().1);
+    assert!(
+        !actor
+            .media_scope("native-live", "/mnt/data/old.png")
+            .unwrap()
+            .1
+    );
+    actor
+        .history_items("native-live", Some("older-page".into()), &mut native)
+        .await
+        .unwrap();
+    assert!(
+        actor
+            .media_scope("native-live", "/mnt/data/old.png")
+            .unwrap()
+            .1
+    );
+    assert!(
+        !actor
+            .media_scope("native-past", "/mnt/data/old.png")
+            .unwrap()
+            .1
+    );
     actor
         .history_page(None, None, false, &mut native)
         .await
@@ -1143,6 +1391,56 @@ async fn management_commands_deduplicate_and_unarchive_does_not_resume_execution
 }
 
 #[tokio::test]
+async fn review_and_delete_use_native_management_methods() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut actor = actor(directory.path().join("review-delete.db")).await;
+    actor.shared = true;
+    created(&mut actor).await;
+
+    let review = command("review");
+    let Begin::Request {
+        id,
+        pending,
+        message,
+    } = actor
+        .begin(Some("native-1".into()), None, "review", &review)
+        .await
+        .unwrap()
+    else {
+        panic!("review RPC")
+    };
+    assert_eq!(message["method"], "review/start");
+    assert_eq!(message["params"]["threadId"], "native-1");
+    actor.pending.insert(id.clone(), *pending);
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
+
+    let delete = command("delete");
+    let Begin::Request {
+        id,
+        pending,
+        message,
+    } = actor
+        .begin(Some("native-1".into()), None, "delete", &delete)
+        .await
+        .unwrap()
+    else {
+        panic!("delete RPC")
+    };
+    assert_eq!(message["method"], "thread/delete");
+    assert_eq!(message["params"]["threadId"], "native-1");
+    actor.pending.insert(id.clone(), *pending);
+    actor
+        .native_message(json!({"id":id,"result":{}}))
+        .await
+        .unwrap();
+    assert!(!actor.tasks.contains_key("native-1"));
+    actor.close_native().await;
+}
+
+#[tokio::test]
 async fn model_overrides_are_explicit_and_cannot_change_during_steer() {
     let directory = tempfile::tempdir().unwrap();
     let mut actor = actor(directory.path().join("model.db")).await;
@@ -1187,13 +1485,40 @@ async fn model_overrides_are_explicit_and_cannot_change_during_steer() {
 }
 
 #[tokio::test]
-async fn workspace_subdirectory_stays_under_an_authorized_root() {
+async fn workspace_accepts_unregistered_directories_and_validates_the_host_path() {
     let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     std::fs::create_dir(dir.path().join("project")).unwrap();
-    let roots = [Workspace { id: "w".into(), name: "ws".into(), path: root.into() }];
-    assert_eq!(resolve_workspace(&roots, &format!("dir:{root}/project")).await.unwrap().name, "project");
-    for invalid in ["dir:/other".into(),format!("dir:{root}/../"),format!("dir:{root}/missing")] {
+    let roots = [Workspace {
+        id: "w".into(),
+        name: "ws".into(),
+        path: root.into(),
+    }];
+    let other = outside.path().to_str().unwrap();
+    assert_eq!(
+        resolve_workspace(&roots, &format!("dir:{other}"))
+            .await
+            .unwrap()
+            .path,
+        other
+    );
+    assert_eq!(resolve_workspace(&[], "dir:/").await.unwrap().path, "/");
+    assert_eq!(resolve_workspace(&roots, "w").await.unwrap().path, root);
+    assert_eq!(
+        resolve_workspace(&roots, &format!("dir:{root}/project"))
+            .await
+            .unwrap()
+            .name,
+        "project"
+    );
+    std::fs::write(dir.path().join("file"), b"text").unwrap();
+    for invalid in [
+        "dir:relative".into(),
+        format!("dir:{root}/file"),
+        format!("dir:{root}/../"),
+        format!("dir:{root}/missing"),
+    ] {
         assert!(resolve_workspace(&roots, &invalid).await.is_err());
     }
 }

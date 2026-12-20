@@ -43,7 +43,10 @@ async fn ingest(
         !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
     };
     if input.schema_version != 1
-        || !matches!(input.provider.as_str(), "codex" | "claude" | "grok" | "gemini")
+        || !matches!(
+            input.provider.as_str(),
+            "codex" | "claude" | "grok" | "gemini"
+        )
         || !bounded(&input.native_session_id, 256)
         || !bounded(&input.native_event_id, 256)
         || input.runtime_hint.len() > 256

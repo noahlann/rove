@@ -116,8 +116,26 @@ class _AuthImageState extends State<AuthImage> {
   );
 }
 
-bool isTool(Json item) =>
-    const {'command', 'file', 'tool'}.contains(item['kind']);
+bool isTool(Json item) => const {
+  'command',
+  'file',
+  'tool',
+  'progress',
+  'subagent',
+  'notice',
+}.contains(item['kind']);
+
+String commandSummary(Json item) {
+  final command = field(item, 'command')
+      .replaceFirst(RegExp(r'^(?:/[^ ]*/)?(?:ba|z)?sh -[a-z]+ +'), '')
+      .replaceFirst(RegExp(r'''^["']'''), '')
+      .trimLeft();
+  final newline = command.indexOf('\n');
+  if (command.length <= 56 && newline < 0) return command;
+  final first = newline < 0 ? command : command.substring(0, newline);
+  return '${String.fromCharCodes(first.runes.take(52))}…';
+}
+
 bool toolFailed(Json item) =>
     item['status'] == 'failed' ||
     (item['exit_code'] != null && item['exit_code'] != 0);
@@ -125,11 +143,21 @@ bool toolFailed(Json item) =>
 List<List<String>> messageRows(
   RoveController c, {
   bool Function(String)? keepSingle,
+}) => groupMessages(
+  c.itemIds,
+  (id) => c.items[id]!.value,
+  keepSingle: keepSingle,
+);
+
+List<List<String>> groupMessages(
+  Iterable<String> ids,
+  Json Function(String) item, {
+  bool Function(String)? keepSingle,
 }) {
   final rows = <List<String>>[];
   bool grouping = false;
-  for (final id in c.itemIds) {
-    final tool = isTool(c.items[id]!.value);
+  for (final id in ids) {
+    final tool = isTool(item(id));
     if (tool && grouping) {
       rows.last.add(id);
     } else {
@@ -145,6 +173,7 @@ class MessageRow extends StatelessWidget {
     this.controller,
     this.ids, {
     super.key,
+    this.history,
     this.onToggle,
     this.expanded = false,
   });
@@ -152,30 +181,35 @@ class MessageRow extends StatelessWidget {
   final bool expanded;
   final RoveController controller;
   final List<String> ids;
-  Widget _item(String id) => ValueListenableBuilder<Json>(
-    key: ValueKey(id),
-    valueListenable: controller.items[id]!,
-    builder: (context, item, _) =>
-        RichMessage(controller: controller, item: item),
-  );
+  final Map<String, Json>? history;
+  Widget _item(String id) => history != null
+      ? RichMessage(controller: controller, item: history![id]!)
+      : ValueListenableBuilder<Json>(
+          key: ValueKey(id),
+          valueListenable: controller.items[id]!,
+          builder: (context, item, _) =>
+              RichMessage(controller: controller, item: item),
+        );
   @override
   Widget build(BuildContext context) {
     if (ids.length == 1) return _item(ids.first);
-    final items = ids.map((id) => controller.items[id]!).toList();
+    final live = history == null
+        ? ids.map((id) => controller.items[id]!).toList()
+        : null;
     return ListenableBuilder(
-      listenable: Listenable.merge(items),
+      listenable: Listenable.merge(live ?? const []),
       builder: (context, _) {
-        final failed = items.where((entry) => toolFailed(entry.value)).length;
+        final items =
+            live?.map((item) => item.value) ?? ids.map((id) => history![id]!);
+        final failed = items.where(toolFailed).length;
         final running = items.any(
           (entry) => const {
             'running',
             'inProgress',
             'starting',
-          }.contains(entry.value['status']),
+          }.contains(entry['status']),
         );
-        final files = items
-            .where((entry) => entry.value['kind'] == 'file')
-            .length;
+        final files = items.where((entry) => entry['kind'] == 'file').length;
         final color = failed > 0
             ? Theme.of(context).colorScheme.error
             : running
@@ -196,7 +230,7 @@ class MessageRow extends StatelessWidget {
                     shrinkWrap: true,
                     itemCount: ids.length,
                     itemBuilder: (ctx, i) =>
-                        controller.items.containsKey(ids[i])
+                        history != null || controller.items.containsKey(ids[i])
                         ? _item(ids[i])
                         : const SizedBox.shrink(),
                   ),
@@ -367,6 +401,10 @@ class AnswerPage extends StatelessWidget {
   final String? machineName;
   final RoveController controller;
   final Json detail;
+  bool get failed => detail['kind'] == 'failed';
+  String get result => failed
+      ? field(detail, 'error', '未记录失败原因，请在电脑端查看原生日志')
+      : field(detail, 'answer');
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
@@ -379,10 +417,9 @@ class AnswerPage extends StatelessWidget {
       ),
       actions: [
         IconButton(
-          tooltip: '复制答复',
+          tooltip: failed ? '复制错误' : '复制答复',
           icon: const Icon(Icons.copy_rounded),
-          onPressed: () =>
-              Clipboard.setData(ClipboardData(text: field(detail, 'answer'))),
+          onPressed: () => Clipboard.setData(ClipboardData(text: result)),
         ),
       ],
     ),
@@ -392,12 +429,20 @@ class AnswerPage extends StatelessWidget {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            markdownContent(
-              context,
-              controller,
-              field(detail, 'task_id'),
-              field(detail, 'answer'),
-            ),
+            if (failed) ...[
+              Text(
+                '本轮失败',
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+              const SizedBox(height: 8),
+              SelectableText(result),
+            ] else
+              markdownContent(
+                context,
+                controller,
+                field(detail, 'task_id'),
+                result,
+              ),
             if (detail['truncated'] == true) const Text('仅显示前 256 KiB'),
           ],
         ),
@@ -484,6 +529,15 @@ class _RichMessageState extends State<RichMessage> {
     final kind = field(item, 'kind');
     final content = objects(item['content']);
     final inline = widget.bodyOnly;
+    if (kind == 'progress' || kind == 'subagent' || kind == 'notice') {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(32, 0, 12, 8),
+        child: SelectableText(
+          text,
+          style: Theme.of(context).textTheme.bodyMedium,
+        ),
+      );
+    }
     Widget change(Json part) {
       final action = switch (part['kind']) {
         'add' => '新增',
@@ -632,14 +686,14 @@ class _RichMessageState extends State<RichMessage> {
     }
     if (tool) {
       final failed = toolFailed(item);
-      final command = field(item, 'command')
-          .replaceFirst(RegExp(r'^(?:/[^ ]*/)?(?:ba|z)?sh -[a-z]+ +'), '')
-          .replaceFirst(RegExp(r'''^["']'''), '');
-      final icon = kind == 'command'
-          ? Icons.terminal_rounded
-          : kind == 'file'
-          ? Icons.difference_outlined
-          : Icons.build_outlined;
+      final icon = switch (kind) {
+        'command' => Icons.terminal_rounded,
+        'file' => Icons.difference_outlined,
+        'progress' => Icons.notes_rounded,
+        'notice' => Icons.info_outline_rounded,
+        'subagent' => Icons.account_tree_outlined,
+        _ => Icons.build_outlined,
+      };
       final status = failed
           ? '失败 ${item['exit_code'] ?? ''}'
           : complete
@@ -647,11 +701,19 @@ class _RichMessageState extends State<RichMessage> {
           : const ['inProgress', 'running'].contains(item['status'])
           ? '执行中'
           : field(item, 'status');
-      final label = kind == 'command'
-          ? '命令输出'
-          : kind == 'file'
-          ? '文件修改'
-          : '工具调用';
+      final label = switch (kind) {
+        'command' => '命令输出',
+        'file' => '文件修改',
+        'progress' => '进度说明',
+        'subagent' => '子 Agent 动态',
+        'notice' => '会话事件',
+        _ => '工具调用',
+      };
+      final summary = switch (kind) {
+        'command' => commandSummary(item),
+        'progress' || 'notice' || 'subagent' => text,
+        _ => label,
+      };
       return Semantics(
         button: true,
         expanded: widget.expanded,
@@ -672,11 +734,7 @@ class _RichMessageState extends State<RichMessage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    kind == 'command'
-                        ? command
-                        : kind == 'file'
-                        ? '文件修改'
-                        : '工具调用',
+                    summary.isEmpty ? label : summary,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -694,12 +752,15 @@ class _RichMessageState extends State<RichMessage> {
                     ),
                   ),
                 const SizedBox(width: 8),
-                Text(
-                  status,
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: failed ? Theme.of(context).colorScheme.error : null,
+                if (!complete || failed)
+                  Text(
+                    status,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: failed
+                          ? Theme.of(context).colorScheme.error
+                          : null,
+                    ),
                   ),
-                ),
                 if (widget.expanded)
                   Tooltip(
                     message: '收起详情',

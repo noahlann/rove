@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "rove-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "rove-daemon"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "rove-ffi"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "rove-core",
  "serde",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "rove-store"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "rove-core",
  "rusqlite",

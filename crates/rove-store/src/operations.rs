@@ -1,5 +1,5 @@
 use super::{Store, StoreError};
-use rusqlite::{OptionalExtension,params};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 impl Store {
     pub fn terminal_started(
@@ -102,20 +102,35 @@ impl Store {
             !native && input["occurred_at_ms"].as_i64().unwrap_or(0) > received - 600000
         }) {
             // Only the daemon's accepted launch receipt can bind a hook to a pane.
-            let terminal = if let Some(launch) = input["runtime_hint"].as_str().and_then(|h| h.strip_prefix("rove-launch:")) {
+            let terminal = if let Some(launch) = input["runtime_hint"]
+                .as_str()
+                .and_then(|h| h.strip_prefix("rove-launch:"))
+            {
                 tx.query_row(
                     "SELECT t.id,t.name,t.workspace FROM managed_commands c
                      JOIN terminal_records t ON t.id=json_extract(c.receipt,'$.task_id')
                      WHERE c.command_id=?1 AND c.task_id='terminal-launch'
                        AND json_extract(c.receipt,'$.status')='native_accepted'
                        AND t.profile=?2 AND t.closed_at_ms IS NULL",
-                    params![launch,input["provider"].as_str()],
-                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
-                ).optional()?
-            } else { None };
-            let workspace = terminal.as_ref().map(|t|t.2.as_str()).or_else(||input["context"]["cwd"].as_str())
-                .and_then(|path|std::path::Path::new(path).file_name()?.to_str())
-                .map(|name|name.chars().take(48).collect::<String>());
+                    params![launch, input["provider"].as_str()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let workspace = terminal
+                .as_ref()
+                .map(|t| t.2.as_str())
+                .or_else(|| input["context"]["cwd"].as_str())
+                .and_then(|path| std::path::Path::new(path).file_name()?.to_str())
+                .map(|name| name.chars().take(48).collect::<String>());
             let n = crate::WebNotification {
                 id: notice,
                 task_id: task,
@@ -127,9 +142,11 @@ impl Store {
                 route: None,
                 provider: input["provider"].as_str().map(str::to_owned),
                 workspace_name: workspace,
-                terminal_id: terminal.as_ref().map(|t|t.0.clone()),
-                summary: input["context"]["message"].as_str().map(|msg|msg.chars().take(108).collect()),
-                result_title: terminal.map(|t|t.1),
+                terminal_id: terminal.as_ref().map(|t| t.0.clone()),
+                summary: input["context"]["message"]
+                    .as_str()
+                    .map(|msg| msg.chars().take(108).collect()),
+                result_title: terminal.map(|t| t.1),
             };
             tx.execute("INSERT INTO workbench_notifications(id,task_id,runtime_epoch,kind,status,created_at_ms,provider,workspace_name,result_title,summary) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![n.id,n.task_id,n.runtime_epoch,n.kind,n.status,received,n.provider,n.workspace_name,n.result_title,n.summary])?;
             tx.execute("INSERT INTO notification_deliveries(id,next_attempt_ms,expires_at_ms,updated_at_ms) VALUES (?1,?2,?3,?2)",params![n.id,received,input["occurred_at_ms"].as_i64().unwrap_or(received).min(received)+600000])?;
@@ -292,21 +309,42 @@ mod tests {
     use super::*;
     #[test]
     fn hook_matches_only_its_accepted_active_terminal() {
-        let mut store=Store::open(":memory:").unwrap();
-        let mut receipt=rove_core::workbench::WorkReceipt{
-            command_id:"launch".into(),task_id:Some("terminal-launch".into()),status:"dispatching".into(),message:None,
+        let mut store = Store::open(":memory:").unwrap();
+        let mut receipt = rove_core::workbench::WorkReceipt {
+            command_id: "launch".into(),
+            task_id: Some("terminal-launch".into()),
+            status: "dispatching".into(),
+            message: None,
         };
-        store.accept_managed_command("terminal-launch","{}",&receipt,1).unwrap();
-        receipt.status="native_accepted".into();
-        receipt.task_id=Some("own:%0@1@2@3".into());
-        store.terminal_started("own:%0@1@2@3","Test","/tmp/project","claude",&receipt,2).unwrap();
-        let mut input=json!({"runtime_hint":"rove-launch:launch","provider":"claude","native_session_id":"session","native_event_id":"ev","kind":"turn_stopped","occurred_at_ms":5,"context":{}});
-        let saved=store.save_hook("key","first",&input,5).unwrap().unwrap();
-        assert_eq!(saved.terminal_id,receipt.task_id);
-        assert_eq!(saved.workspace_name.as_deref(),Some("project"));
+        store
+            .accept_managed_command("terminal-launch", "{}", &receipt, 1)
+            .unwrap();
+        receipt.status = "native_accepted".into();
+        receipt.task_id = Some("own:%0@1@2@3".into());
+        store
+            .terminal_started(
+                "own:%0@1@2@3",
+                "Test",
+                "/tmp/project",
+                "claude",
+                &receipt,
+                2,
+            )
+            .unwrap();
+        let mut input = json!({"runtime_hint":"rove-launch:launch","provider":"claude","native_session_id":"session","native_event_id":"ev","kind":"turn_stopped","occurred_at_ms":5,"context":{}});
+        let saved = store.save_hook("key", "first", &input, 5).unwrap().unwrap();
+        assert_eq!(saved.terminal_id, receipt.task_id);
+        assert_eq!(saved.workspace_name.as_deref(), Some("project"));
         assert!(saved.summary.is_none());
-        input["provider"]=json!("grok");
-        assert!(store.save_hook("other","second",&input,6).unwrap().unwrap().terminal_id.is_none());
+        input["provider"] = json!("grok");
+        assert!(
+            store
+                .save_hook("other", "second", &input, 6)
+                .unwrap()
+                .unwrap()
+                .terminal_id
+                .is_none()
+        );
     }
     #[test]
     fn terminal_launch_registration_and_receipt_commit_atomically() {

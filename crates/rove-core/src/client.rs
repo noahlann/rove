@@ -134,7 +134,7 @@ impl WorkbenchClient {
                 trim(&mut task);
                 self.task = Some(task.clone());
                 self.fresh = false;
-                Ok(json!({"type":"snapshot","task":task}))
+                Ok(json!({"type":"snapshot","task":task,"summary":task.summary()}))
             }
             "update" => self.update(&frame),
             "overview" | "summary" | "notification" | "authenticated" => Ok(frame),
@@ -214,6 +214,10 @@ impl WorkbenchClient {
                     return Err(ClientError::Invalid("request budget".into()));
                 }
                 task.requests = requests;
+                if let Some(agent) = event["task"].get("subagent") {
+                    task.subagent = serde_json::from_value(agent.clone())
+                        .map_err(|error| ClientError::Invalid(error.to_string()))?;
+                }
                 for (key, target) in [
                     ("status", &mut task.status),
                     ("title", &mut task.title),
@@ -281,6 +285,26 @@ mod tests {
             Err(ClientError::Resync)
         ));
     }
+    #[test]
+    fn snapshot_and_state_refresh_the_selected_session_summary() {
+        let mut client = WorkbenchClient::default();
+        feed(&mut client, json!({"type":"select","task_id":"thread"})).unwrap();
+        let mut frame = snapshot();
+        frame["task"]["subagent"] = json!({"parent_id":"parent","name":"Scout"});
+        frame["task"]["requests"] = json!([{
+            "id":"a", "native_id":1, "kind":"command", "item_id":"x", "turn_id":"turn",
+            "reason":"test", "questions":[], "status":"open"
+        }]);
+        let initial = feed(&mut client, frame).unwrap();
+        assert_eq!(initial["summary"]["pending_count"], 1);
+        let frame = json!({"type":"update","task_id":"thread","cursor":"9007199254740994",
+            "event":{"type":"state","task":{"id":"thread","runtime_epoch":"epoch","history_generation":"g"},
+                "requests":[]}});
+        let update = feed(&mut client, frame).unwrap();
+        assert_eq!(update["patch"]["task"]["pending_count"], 0);
+        assert_eq!(update["patch"]["task"]["subagent"]["parent_id"], "parent");
+    }
+
     #[test]
     fn service_tier_and_catalog_effort_survive_snapshot_and_updates() {
         let mut client = WorkbenchClient::default();

@@ -67,7 +67,11 @@ impl Identity {
                     .ok()
                     .and_then(|name| display_name(&name))
             })
-            .or_else(|| std::env::var("HOSTNAME").ok().and_then(|name| display_name(&name)));
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .and_then(|name| display_name(&name))
+            });
         Self {
             store,
             machine_name,
@@ -341,10 +345,21 @@ pub(crate) async fn devices(
     Query(query): Query<NoticeQuery>,
 ) -> Result<Json<Value>, ApiError> {
     admin(&principal)?;
-    if query.cursor.as_ref().is_some_and(|s| s.is_empty() || s.len() > 128) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_cursor", "Invalid device cursor"));
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|s| s.is_empty() || s.len() > 128)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_cursor",
+            "Invalid device cursor",
+        ));
     }
-    let (items, next) = state.store.run(move |store| store.devices(query.cursor.as_deref())).await?;
+    let (items, next) = state
+        .store
+        .run(move |store| store.devices(query.cursor.as_deref()))
+        .await?;
     Ok(Json(json!({"items":items, "next_cursor":next})))
 }
 pub(crate) async fn revoke(
@@ -403,7 +418,12 @@ pub(crate) async fn notices(
     };
     let (items, unread) = state
         .store
-        .run(move |store| Ok((store.notifications(before, &id)?, store.unread_notifications()?)))
+        .run(move |store| {
+            Ok((
+                store.notifications(before, &id)?,
+                store.unread_notifications()?,
+            ))
+        })
         .await?;
     let cursor = items
         .last()
@@ -417,16 +437,52 @@ pub(crate) async fn clear_notices(
     State(state): State<AppState>,
     Json(scope): Json<rove_store::NoticeCleanup>,
 ) -> Result<Json<Value>, ApiError> {
-    let (count, unread) = state.store.run(move |store| {
-        Ok((store.clear_notifications(scope)?, store.unread_notifications()?))
-    }).await?;
+    let (count, unread) = state
+        .store
+        .run(move |store| {
+            Ok((
+                store.clear_notifications(scope)?,
+                store.unread_notifications()?,
+            ))
+        })
+        .await?;
+    Ok(Json(json!({"count":count,"unread_count":unread})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionRead {
+    task_id: String,
+    runtime_epoch: String,
+    through_ms: i64,
+}
+
+pub(crate) async fn read_session(
+    State(state): State<AppState>,
+    Json(input): Json<SessionRead>,
+) -> Result<Json<Value>, ApiError> {
+    let (count, unread) = state
+        .store
+        .run(move |store| {
+            let count = store.read_session_results(
+                &input.task_id,
+                &input.runtime_epoch,
+                input.through_ms,
+                now_ms(),
+            )?;
+            Ok((count, store.unread_notifications()?))
+        })
+        .await?;
     Ok(Json(json!({"count":count,"unread_count":unread})))
 }
 
 pub(crate) async fn read_all_notices(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    let count = state.store.run(|store| store.read_all_notifications(now_ms())).await?;
+    let count = state
+        .store
+        .run(|store| store.read_all_notifications(now_ms()))
+        .await?;
     Ok(Json(json!({"status":"read","count":count})))
 }
 
@@ -591,15 +647,27 @@ mod tests {
         let get = request(&router, "/v1/settings", ADMIN, None).await.1;
         assert_eq!(get["notifications"]["notify_sound"], false);
         assert_eq!(get["notifications"]["notify_waiting"], false);
-        let saved = request(&router, "/v1/settings", ADMIN, Some(json!({"notify_sound":true})))
-            .await.1;
-        assert_eq!(saved["notifications"], json!({
-            "notify_waiting":false, "notify_finished":true, "notify_sound":true
-        }));
+        let saved = request(
+            &router,
+            "/v1/settings",
+            ADMIN,
+            Some(json!({"notify_sound":true})),
+        )
+        .await
+        .1;
+        assert_eq!(
+            saved["notifications"],
+            json!({
+                "notify_waiting":false, "notify_finished":true, "notify_sound":true
+            })
+        );
         assert!(*store.notice_sound.borrow());
-        assert!(serde_json::from_value::<PreferenceUpdate>(
-            json!({"notify_sound":false,"unexpected":true})
-        ).is_err());
+        assert!(
+            serde_json::from_value::<PreferenceUpdate>(
+                json!({"notify_sound":false,"unexpected":true})
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -660,11 +728,15 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            request(&router, "/v1/push/test-requests", token, None).await.0,
+            request(&router, "/v1/push/test-requests", token, None)
+                .await
+                .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            request(&router, "/v1/push/test-requests", ADMIN, None).await.1,
+            request(&router, "/v1/push/test-requests", ADMIN, None)
+                .await
+                .1,
             json!({"items":[]})
         );
         assert_eq!(

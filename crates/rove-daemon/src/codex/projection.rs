@@ -29,6 +29,28 @@ fn tail(text: &str, limit: usize) -> String {
     text[start..].to_owned()
 }
 
+pub(super) fn diagnostic(error: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for text in [
+        error.as_str(),
+        error["message"].as_str(),
+        error["additionalDetails"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(text.to_owned());
+    }
+    if !error["codexErrorInfo"].is_null() {
+        parts.push(error["codexErrorInfo"].to_string());
+    }
+    if parts.is_empty() && error.as_object().is_some_and(|object| !object.is_empty()) {
+        parts.push(error.to_string());
+    }
+    (!parts.is_empty()).then(|| tail(&parts.join("\n"), MAX_ITEM_TEXT))
+}
+
 pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
     let kind = value["type"].as_str()?;
     let mut content = Vec::new();
@@ -61,7 +83,9 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
                 rich_bytes += kept.len();
                 content.push(MessageContent::Text { text: kept });
             } else if matches!(part["type"].as_str(), Some("audio" | "localAudio")) {
-                content.push(MessageContent::Text { text: "[语音消息]".into() });
+                content.push(MessageContent::Text {
+                    text: "[语音消息]".into(),
+                });
             } else if let Some(source) = part["path"]
                 .as_str()
                 .or_else(|| part["url"].as_str())
@@ -162,7 +186,14 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
-        "agentMessage" => ("assistant", value["text"].as_str().unwrap_or("").into()),
+        "agentMessage" => {
+            let role = if value["phase"] == "commentary" && !value["questions"].is_array() {
+                "progress"
+            } else {
+                "assistant"
+            };
+            (role, value["text"].as_str().unwrap_or("").into())
+        }
         "commandExecution" => (
             "command",
             value["aggregatedOutput"].as_str().unwrap_or("").into(),
@@ -197,13 +228,14 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
         }
         "contextCompaction" => (
             "notice",
-            if completed { "上下文已压缩" } else { "正在压缩上下文…" }.into(),
+            if completed {
+                "上下文已压缩"
+            } else {
+                "正在压缩上下文…"
+            }
+            .into(),
         ),
-        "mcpToolCall"
-        | "dynamicToolCall"
-        | "webSearch"
-        | "collabAgentToolCall"
-        | "subAgentActivity" => (
+        "mcpToolCall" | "dynamicToolCall" | "webSearch" | "collabAgentToolCall" => (
             "tool",
             value["tool"]
                 .as_str()
@@ -211,6 +243,17 @@ pub(super) fn project_item(value: &Value, completed: bool) -> Option<WorkItem> {
                 .unwrap_or(kind)
                 .into(),
         ),
+        "subAgentActivity" => {
+            let action = match value["kind"].as_str() {
+                Some("started") => "启动",
+                Some("interacted") => "交互",
+                Some("interrupted") => "中断",
+                Some("completed") => "完成",
+                _ => "活动",
+            };
+            let path = value["agentPath"].as_str().unwrap_or("");
+            ("subagent", format!("子 Agent · {action} {path}"))
+        }
         // Reasoning content is not a conversation message. Keep only public agent output.
         _ => return None,
     };
@@ -372,22 +415,28 @@ impl Actor {
             }
             "thread/settings/updated" => {
                 // A native snapshot supersedes the optimistic values on older in-flight RPCs.
-                for pending in self.pending.values_mut().filter(|p| p.task_id.as_ref()==Some(&id)) {
+                for pending in self
+                    .pending
+                    .values_mut()
+                    .filter(|p| p.task_id.as_ref() == Some(&id))
+                {
                     pending.model = None;
                     pending.effort = None;
                     pending.service_tier = None;
                     pending.collaboration_mode = None;
                 }
                 if let Some(task) = self.tasks.get_mut(&id) {
-                    let settings=&params["threadSettings"];
+                    let settings = &params["threadSettings"];
                     if let Some(tier) = settings.get("serviceTier") {
                         task.service_tier = tier.as_str().map(str::to_owned);
                     }
-                    if let Some(mode)=settings["collaborationMode"]["mode"].as_str(){
-                        task.collaboration_mode=Some(mode.to_owned());
+                    if let Some(mode) = settings["collaborationMode"]["mode"].as_str() {
+                        task.collaboration_mode = Some(mode.to_owned());
                     }
-                    if let Some(effort)=settings.get("effort").or_else(||settings["collaborationMode"]["settings"].get("reasoning_effort")){
-                        task.effort=effort.as_str().map(str::to_owned);
+                    if let Some(effort) = settings.get("effort").or_else(|| {
+                        settings["collaborationMode"]["settings"].get("reasoning_effort")
+                    }) {
+                        task.effort = effort.as_str().map(str::to_owned);
                     }
                     if let Some(model) = params["threadSettings"]["model"].as_str() {
                         task.model = model.into();
@@ -460,6 +509,7 @@ impl Actor {
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.status = match params["status"]["type"].as_str() {
                         Some("active") => "running",
+                        Some("idle") if task.status == "failed" => "failed",
                         Some("idle") => "idle",
                         Some("systemError") => "failed",
                         _ => "offline",
@@ -541,23 +591,34 @@ impl Actor {
             "item/started" | "item/completed" => {
                 self.flush_deltas();
                 let mut native_item = params["item"].clone();
-                if method=="item/completed" && let Some(turn)=params["turnId"].as_str(){
-                    self.async_input(&id,turn,&native_item).await?;
+                if method == "item/completed"
+                    && let Some(turn) = params["turnId"].as_str()
+                {
+                    self.async_input(&id, turn, &native_item).await?;
                 }
-                if method == "item/completed" && native_item["type"] == "agentMessage"
+                if method == "item/completed"
+                    && native_item["type"] == "agentMessage"
                     && !native_item["questions"].is_array()
                     && native_item["phase"] != "commentary"
-                    && let (Some(turn),Some(text)) = (params["turnId"].as_str(),native_item["text"].as_str())
-                    && !turn.is_empty() && !text.trim().is_empty()
+                    && let (Some(turn), Some(text)) =
+                        (params["turnId"].as_str(), native_item["text"].as_str())
+                    && !turn.is_empty()
+                    && !text.trim().is_empty()
                     && (self.answers.contains_key(&id) || self.answers.len() < super::MAX_TASKS)
                 {
                     let end = text.floor_char_boundary(256 * 1024);
-                    self.answers.insert(id.clone(),(turn.to_owned(),text[..end].to_owned(),end < text.len()));
+                    self.answers.insert(
+                        id.clone(),
+                        (turn.to_owned(), text[..end].to_owned(), end < text.len()),
+                    );
                 }
                 self.prepare_native_item(&id, &mut native_item).await;
                 if let Some(item) = project_item(&native_item, method == "item/completed") {
                     if let Some(task) = self.tasks.get_mut(&id) {
-                        self.image_refs.entry(id.clone()).or_default().observe(&item);
+                        self.image_refs
+                            .entry(id.clone())
+                            .or_default()
+                            .observe(&item);
                         if let Some(old) = task.items.iter_mut().find(|old| old.id == item.id) {
                             *old = item.clone();
                         } else {
@@ -584,6 +645,7 @@ impl Actor {
             "turn/completed" => {
                 self.flush_deltas();
                 if let Some(task) = self.tasks.get_mut(&id) {
+                    let same_turn = task.turn_id.as_deref() == params["turn"]["id"].as_str();
                     task.turn_id = params["turn"]["id"].as_str().map(str::to_owned);
                     task.status = match params["turn"]["status"].as_str() {
                         Some("completed") => "idle",
@@ -591,9 +653,13 @@ impl Actor {
                         _ => "failed",
                     }
                     .into();
-                    task.error = params["turn"]["error"]["message"]
-                        .as_str()
-                        .map(str::to_owned);
+                    task.error = diagnostic(&params["turn"]["error"]).or_else(|| {
+                        if same_turn && task.status == "failed" {
+                            task.error.take()
+                        } else {
+                            None
+                        }
+                    });
                     task.requests.clear();
                 }
                 let kind = self
@@ -641,10 +707,14 @@ impl Actor {
             }
             "error" => {
                 if let Some(task) = self.tasks.get_mut(&id) {
-                    task.error = params["error"]["message"]
-                        .as_str()
-                        .or_else(|| params["message"].as_str())
-                        .map(str::to_owned);
+                    if params["turnId"].is_string()
+                        && task.turn_id.is_some()
+                        && params["turnId"].as_str() != task.turn_id.as_deref()
+                    {
+                        return Ok(());
+                    }
+                    task.error =
+                        diagnostic(&params["error"]).or_else(|| diagnostic(&params["message"]));
                 }
                 self.publish_state(&id);
             }
@@ -676,10 +746,14 @@ impl Actor {
             if let Some(id) = pending.task_id.as_ref() {
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.error = Some(text);
-                    if pending.kind=="async_answer" && let Some(request)=task.requests.iter_mut()
-                        .find(|r|r.command_id.as_ref()==Some(&receipt.command_id)){
-                        request.status="open".into();
-                        request.command_id=None;
+                    if pending.kind == "async_answer"
+                        && let Some(request) = task
+                            .requests
+                            .iter_mut()
+                            .find(|r| r.command_id.as_ref() == Some(&receipt.command_id))
+                    {
+                        request.status = "open".into();
+                        request.command_id = None;
                     }
                     if pending.kind == "message" && task.status == "starting" {
                         task.status = "idle".into();
@@ -688,11 +762,17 @@ impl Actor {
                 self.publish_state(id);
                 self.checkpoint(id).await?;
             }
-        } else if pending.kind=="async_answer" {
-            if let Some(id)=pending.task_id.as_deref() && let Some(task)=self.tasks.get_mut(id)
-                && let Some(index)=task.requests.iter().position(|r|r.command_id.as_ref()==Some(&receipt.command_id)) {
-                let request=task.requests.remove(index);
-                self.notice(id,"attention","resolved",&request.id).await?;
+        } else if pending.kind == "async_answer" {
+            if let Some(id) = pending.task_id.as_deref()
+                && let Some(task) = self.tasks.get_mut(id)
+                && let Some(index) = task
+                    .requests
+                    .iter()
+                    .position(|r| r.command_id.as_ref() == Some(&receipt.command_id))
+            {
+                let request = task.requests.remove(index);
+                self.notice(id, "attention", "resolved", &request.id)
+                    .await?;
                 self.publish_state(id);
             }
         } else if pending.kind == "create" {
@@ -702,6 +782,7 @@ impl Actor {
                 .ok_or("Codex returned no thread ID")?
                 .to_owned();
             let task = TaskView {
+                subagent: super::shared::subagent(&result["thread"]),
                 history_generation: String::new(),
                 id: id.clone(),
                 runtime_epoch: self.epoch.clone(),
@@ -718,7 +799,9 @@ impl Actor {
                 trimmed: false,
                 origin: "rove".into(),
                 history_cursor: None,
-                collaboration_mode: result["collaborationMode"]["mode"].as_str().map(str::to_owned),
+                collaboration_mode: result["collaborationMode"]["mode"]
+                    .as_str()
+                    .map(str::to_owned),
                 effort: result["reasoningEffort"].as_str().map(str::to_owned),
                 service_tier: result["serviceTier"].as_str().map(str::to_owned),
                 token_usage: None,
@@ -737,7 +820,9 @@ impl Actor {
             if let Some(task) = self.tasks.get_mut(&id) {
                 task.history_generation = format!("fork-{}", receipt.command_id);
                 task.model = message["result"]["model"].as_str().unwrap_or("").into();
-                task.effort = message["result"]["reasoningEffort"].as_str().map(str::to_owned);
+                task.effort = message["result"]["reasoningEffort"]
+                    .as_str()
+                    .map(str::to_owned);
                 task.service_tier = message["result"]["serviceTier"].as_str().map(str::to_owned);
                 task.origin = "rove".into();
             }
@@ -774,7 +859,7 @@ impl Actor {
                 self.checkpoint(id).await?;
                 self.publish_state(id);
             }
-        } else if pending.kind == "archive" {
+        } else if matches!(pending.kind.as_str(), "archive" | "delete") {
             if let Some(id) = pending.task_id.as_ref() {
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.status = "archived".into();
@@ -802,9 +887,14 @@ impl Actor {
                 self.metadata(&message["result"]["thread"], true)?;
                 if let Some(task) = self.tasks.get_mut(id) {
                     task.model = message["result"]["model"].as_str().unwrap_or("").into();
-                    task.effort = message["result"]["reasoningEffort"].as_str().map(str::to_owned);
-                    task.service_tier = message["result"]["serviceTier"].as_str().map(str::to_owned);
-                    task.collaboration_mode = message["result"]["collaborationMode"]["mode"].as_str().map(str::to_owned);
+                    task.effort = message["result"]["reasoningEffort"]
+                        .as_str()
+                        .map(str::to_owned);
+                    task.service_tier =
+                        message["result"]["serviceTier"].as_str().map(str::to_owned);
+                    task.collaboration_mode = message["result"]["collaborationMode"]["mode"]
+                        .as_str()
+                        .map(str::to_owned);
                     task.origin = "existing".into();
                     task.runtime_epoch = format!("{}/{}", self.epoch, receipt.command_id);
                 }
@@ -822,8 +912,8 @@ impl Actor {
                     if let Some(mode) = &pending.collaboration_mode {
                         task.collaboration_mode = Some(mode.clone());
                     }
-                    if let Some(effort)=&pending.effort{
-                        task.effort=Some(effort.clone());
+                    if let Some(effort) = &pending.effort {
+                        task.effort = Some(effort.clone());
                     }
                     if let Some(tier) = &pending.service_tier {
                         task.service_tier = tier.clone();
@@ -906,7 +996,11 @@ impl Actor {
         self.add_request(id, request).await
     }
 
-    pub(super) async fn add_request(&mut self,id:&str,request:HumanRequest)->Result<(),String>{
+    pub(super) async fn add_request(
+        &mut self,
+        id: &str,
+        request: HumanRequest,
+    ) -> Result<(), String> {
         let encoded = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
         let task = self.tasks.get_mut(id).ok_or("Missing native task")?;
         if task.turn_id.is_none() && !request.turn_id.is_empty() {
@@ -937,6 +1031,19 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_intermediate_messages_are_progress() {
+        let mut msg = json!({"type":"agentMessage","id":"a","text":"working"});
+        assert_eq!(project_item(&msg, true).unwrap().kind, "assistant");
+        msg["phase"] = json!("commentary");
+        assert_eq!(project_item(&msg, true).unwrap().kind, "progress");
+        msg["questions"] = json!([{"id":"q"}]);
+        assert_eq!(project_item(&msg, true).unwrap().kind, "assistant");
+        msg["phase"] = json!("final_answer");
+        msg["questions"] = Value::Null;
+        assert_eq!(project_item(&msg, true).unwrap().kind, "assistant");
+    }
+
     #[test]
     fn item_projection_keeps_native_command_result_and_utf8_bounds() {
         let item=project_item(&json!({"id":"tool-1","type":"commandExecution","command":"printf test","cwd":"/workspace","status":"completed","exitCode":7,"aggregatedOutput":"输出".repeat(10000)}),true).unwrap();

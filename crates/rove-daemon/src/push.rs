@@ -46,7 +46,9 @@ fn work_category(configured: Option<&str>) -> anyhow::Result<&str> {
     };
     anyhow::ensure!(
         (1..=48).contains(&category.len())
-            && category.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'),
+            && category
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_'),
         "Invalid Push Kit category"
     );
     Ok(category)
@@ -235,9 +237,13 @@ impl TestRequest {
         // Huawei's msg field can contain rejected tokens. Never retain the raw response.
         let id = response["requestId"].as_str()?;
         let code = response["code"].as_str()?;
-        if id == token || !(1..=128).contains(&id.len())
-            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            || code.len() != 8 || !code.bytes().all(|c| c.is_ascii_digit())
+        if id == token
+            || !(1..=128).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            || code.len() != 8
+            || !code.bytes().all(|c| c.is_ascii_digit())
         {
             return None;
         }
@@ -250,8 +256,10 @@ impl TestRequest {
     }
 
     fn recent(store: &rove_store::Store, now: i64) -> Result<Vec<Self>, rove_store::StoreError> {
-        let mut records: Vec<Self> = store.setting(TRACE_KEY)?
-            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut records: Vec<Self> = store
+            .setting(TRACE_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         records.retain(|row| row.at_ms > now.saturating_sub(TRACE_TTL_MS));
         Ok(records)
     }
@@ -269,7 +277,10 @@ pub(crate) async fn test_requests(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Value>, ApiError> {
     crate::identity::admin(&principal)?;
-    let rows = state.store.run(|s| TestRequest::recent(s, now_ms())).await?;
+    let rows = state
+        .store
+        .run(|s| TestRequest::recent(s, now_ms()))
+        .await?;
     Ok(Json(json!({"items":rows})))
 }
 
@@ -277,12 +288,46 @@ pub(crate) async fn test_requests(
 fn preview_text(value: &str) -> bool {
     let lower = value.to_lowercase();
     !value.trim().is_empty()
-        && value.chars().all(|c| c.is_alphanumeric() || " -，。！、；：,.!…（）()".contains(c))
-        && !value.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s.len() >= 18)
-        && !["secret","password","passwd","token","authorization","bearer","credential","api key",
-            "apikey","api-key","private key","sk-","密钥","凭证","口令","密码","令牌","验证码","密碼",
-            "sudo ","curl ","git ","npm ","cargo ","bash ","powershell ","ssh ","rm ","python ","http"]
-            .iter().any(|s| lower.contains(s))
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -，。！、；：,.!…（）()".contains(c))
+        && !value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| s.len() >= 18)
+        && ![
+            "secret",
+            "password",
+            "passwd",
+            "token",
+            "authorization",
+            "bearer",
+            "credential",
+            "api key",
+            "apikey",
+            "api-key",
+            "private key",
+            "sk-",
+            "密钥",
+            "凭证",
+            "口令",
+            "密码",
+            "令牌",
+            "验证码",
+            "密碼",
+            "sudo ",
+            "curl ",
+            "git ",
+            "npm ",
+            "cargo ",
+            "bash ",
+            "powershell ",
+            "ssh ",
+            "rm ",
+            "python ",
+            "http",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
 }
 
 fn push_copy(job: &PushJob) -> (String, String) {
@@ -297,7 +342,11 @@ fn push_copy(job: &PushJob) -> (String, String) {
         return (title, generic.into());
     }
     let mut labels = vec![title.as_str()];
-    if let Some(name) = job.workspace.as_deref().filter(|s| preview_text(s) && s.chars().count() <= 32) {
+    if let Some(name) = job
+        .workspace
+        .as_deref()
+        .filter(|s| preview_text(s) && s.chars().count() <= 32)
+    {
         labels.push(name);
     }
     match job.provider.as_deref() {
@@ -306,7 +355,9 @@ fn push_copy(job: &PushJob) -> (String, String) {
         Some("grok") => labels.push("Grok"),
         _ => {}
     }
-    let body = job.summary.as_deref()
+    let body = job
+        .summary
+        .as_deref()
         .filter(|s| job.kind == "completed" && preview_text(s))
         .unwrap_or(generic);
     (labels.join(" · "), body.chars().take(70).collect())
@@ -376,8 +427,13 @@ pub(crate) async fn status(
 ) -> Result<Json<Value>, ApiError> {
     let paired = principal.id.is_some();
     let (enabled, preview) = match principal.id {
-        Some(id) => state.store.run(move |s| Ok((s.push_enabled(&id)?,s.push_preview(&id)?))).await?,
-        None => (false,false),
+        Some(id) => {
+            state
+                .store
+                .run(move |s| Ok((s.push_enabled(&id)?, s.push_preview(&id)?)))
+                .await?
+        }
+        None => (false, false),
     };
     let kit = state.store.push.as_ref();
     Ok(Json(json!({
@@ -479,7 +535,10 @@ mod tests {
     }
     #[test]
     fn push_business_status_is_required() {
-        assert_eq!(classify(200, &json!({"code":"80000000"})), Outcome::Accepted);
+        assert_eq!(
+            classify(200, &json!({"code":"80000000"})),
+            Outcome::Accepted
+        );
         assert_eq!(
             classify(200, &json!({"code":"80300007"})),
             Outcome::InvalidToken
@@ -517,7 +576,11 @@ mod tests {
         assert_eq!(records.len(), TRACE_LIMIT);
         assert_eq!(records[0].request_id, format!("request-{TRACE_LIMIT}"));
         assert_eq!(records[0].code, "80000000");
-        assert!(TestRequest::recent(&store, end + TRACE_TTL_MS).unwrap().is_empty());
+        assert!(
+            TestRequest::recent(&store, end + TRACE_TTL_MS)
+                .unwrap()
+                .is_empty()
+        );
     }
     #[test]
     fn push_signs_ps256_binds_tokens_and_keeps_click_data_opaque() {
@@ -573,7 +636,10 @@ mod tests {
         let body = kit.payload(&job, "token", 1000);
         assert_eq!(body["payload"]["notification"]["category"], "WORK");
         assert_eq!(body["payload"]["notification"]["foregroundShow"], true);
-        assert_eq!(body["payload"]["notification"]["notificationFlags"]["isSoundEnabled"], true);
+        assert_eq!(
+            body["payload"]["notification"]["notificationFlags"]["isSoundEnabled"],
+            true
+        );
         assert_eq!(
             body["payload"]["notification"]["clickAction"]["data"],
             json!({"machine_id":"machine","rove_route":"opaque"})
@@ -587,12 +653,22 @@ mod tests {
         let msg = &enriched["payload"]["notification"];
         assert_eq!(msg["category"], "WORK");
         assert_eq!(msg["notificationFlags"]["isSoundEnabled"], false);
-        assert_eq!(msg["title"],"Rove · RoveApp · Codex");
-        assert_eq!(msg["body"],"完成预览，测试通过");
-        assert_eq!(msg["clickAction"],body["payload"]["notification"]["clickAction"]);
-        for sensitive in ["secret-key", "密码 123456","/root/projects","git status","curl https://example.org","Bearer abc"] {
+        assert_eq!(msg["title"], "Rove · RoveApp · Codex");
+        assert_eq!(msg["body"], "完成预览，测试通过");
+        assert_eq!(
+            msg["clickAction"],
+            body["payload"]["notification"]["clickAction"]
+        );
+        for sensitive in [
+            "secret-key",
+            "密码 123456",
+            "/root/projects",
+            "git status",
+            "curl https://example.org",
+            "Bearer abc",
+        ] {
             job.summary = Some(sensitive.into());
-            assert_eq!(push_copy(&job).1,notice_text("completed"));
+            assert_eq!(push_copy(&job).1, notice_text("completed"));
         }
         assert_eq!(body["pushOptions"], json!({"ttl":600,"testMessage":true}));
         kit.test = false;
@@ -604,7 +680,10 @@ mod tests {
         let first = kit.payload(&job, "token", 1000);
         job.machine = "b".repeat(32);
         let second = kit.payload(&job, "token", 1000);
-        assert_ne!(first["payload"]["notification"]["notifyId"], second["payload"]["notification"]["notifyId"]);
+        assert_ne!(
+            first["payload"]["notification"]["notifyId"],
+            second["payload"]["notification"]["notifyId"]
+        );
         assert_eq!(second["payload"]["notification"]["title"], "Rove · #bbbbbb");
         assert!(!second.to_string().contains("RoveApp"));
     }

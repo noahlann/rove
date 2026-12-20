@@ -79,6 +79,10 @@ fn pane_id(value: &str) -> bool {
         && value[1..].bytes().all(|b| b.is_ascii_digit())
         && value.len() > 1
 }
+pub(crate) fn codex_tui_installed() -> bool {
+    cfg!(unix) && executable("tmux").is_some() && executable("codex").is_some()
+}
+
 fn executable(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("ROVE_TERMINAL_PATH").or_else(|| std::env::var_os("PATH"))?;
     std::env::split_paths(&path)
@@ -606,17 +610,35 @@ pub(crate) struct Create {
     name: String,
     native_action: Option<String>,
     session_id: Option<String>,
+    runtime_epoch: Option<String>,
+    history_generation: Option<String>,
 }
 
-fn session_args(profile:&str,action:Option<&str>,id:Option<&str>)->Result<Vec<String>,ApiError>{
-    if action.is_none() && id.is_none() { return Ok(Vec::new()); }
-    let id=id.unwrap_or("");
-    let valid=id.len()==36 && id.bytes().enumerate().all(|(i,b)| if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_hexdigit()});
-    if !valid {return Err(conflict("请填写完整的原生会话 UUID"));}
-    match (profile,action) {
-        ("claude",Some("attach"))=> Ok(args(&["attach",id])),
-        ("claude"|"grok",Some("resume"))=> Ok(args(&["--resume",id])),
-        _=> Err(conflict("该工具不支持此接入方式"))
+fn session_args(
+    profile: &str,
+    action: Option<&str>,
+    id: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    if action.is_none() && id.is_none() {
+        return Ok(Vec::new());
+    }
+    let id = id.unwrap_or("");
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    if !valid {
+        return Err(conflict("请填写完整的原生会话 UUID"));
+    }
+    match (profile, action) {
+        ("claude", Some("attach")) => Ok(args(&["attach", id])),
+        ("codex", Some("shared_tui")) => Ok(args(&["resume", id])),
+        ("claude" | "grok", Some("resume")) => Ok(args(&["--resume", id])),
+        _ => Err(conflict("该工具不支持此接入方式")),
     }
 }
 pub(crate) async fn create(
@@ -631,9 +653,21 @@ pub(crate) async fn create(
     if input.name.is_empty() || input.name.len() > 128 {
         return Err(conflict("Use a terminal name of 1-128 bytes"));
     }
-    let extra=session_args(&input.profile,input.native_action.as_deref(),input.session_id.as_deref())?;
+    let mut extra = session_args(
+        &input.profile,
+        input.native_action.as_deref(),
+        input.session_id.as_deref(),
+    )?;
     let mut canonical = json!({"workspace_id":input.workspace_id,"profile":input.profile,"name":input.name,"actor":actor_id(&principal)});
-    if !extra.is_empty() {canonical["native_action"]=json!(input.native_action);canonical["session_id"]=json!(input.session_id);}
+    if !extra.is_empty() {
+        canonical["native_action"] = json!(input.native_action);
+        canonical["session_id"] = json!(input.session_id);
+    }
+    let shared_tui = input.native_action.as_deref() == Some("shared_tui");
+    if shared_tui {
+        canonical["runtime_epoch"] = json!(input.runtime_epoch);
+        canonical["history_generation"] = json!(input.history_generation);
+    }
     let session = format!("rove-{}", &crate::identity::hash(&input.command_id)[..32]);
     let socket = state.terminals.own_socket();
     let key = input.command_id.clone();
@@ -686,10 +720,35 @@ pub(crate) async fn create(
             json!({"id":receipt.task_id,"session":session,"mode":"native_terminal","status":"native_accepted","command_id":receipt.command_id}),
         ));
     }
-    let catalog = crate::codex::routes::engine(&state)?.catalog().await?;
-    let roots: Vec<rove_core::workbench::Workspace> = serde_json::from_value(catalog["workspaces"].clone())
-        .map_err(|_| conflict("Workspace list is unavailable"))?;
-    let path = crate::codex::resolve_workspace(&roots, &input.workspace_id).await?.path;
+    let path = if shared_tui {
+        let epoch = input
+            .runtime_epoch
+            .ok_or_else(|| conflict("缺少执行代次"))?;
+        let history = input
+            .history_generation
+            .ok_or_else(|| conflict("缺少历史代次"))?;
+        let id = input
+            .session_id
+            .ok_or_else(|| conflict("缺少原生会话 ID"))?;
+        let cwd = crate::codex::routes::engine(&state)?
+            .terminal_target(id, epoch.clone(), history)
+            .await?;
+        // Only a TUI client is launched. Never fall back to a standalone engine.
+        extra.extend([
+            "--remote".to_owned(),
+            crate::codex::remote_endpoint(&epoch).await?,
+        ]);
+        cwd
+    } else {
+        let roots = if input.workspace_id.starts_with("dir:") {
+            Vec::new()
+        } else {
+            crate::codex::routes::engine(&state)?.roots().await?
+        };
+        crate::codex::resolve_workspace(&roots, &input.workspace_id)
+            .await?
+            .path
+    };
     let binary = match input.profile.as_str() {
         "shell" => PathBuf::from("/bin/bash"),
         "claude" | "grok" | "gemini" | "codex" => executable(&input.profile)
@@ -746,8 +805,15 @@ pub(crate) async fn create(
             state.store.root.join("hook.sock").display()
         ),
     ]);
-    if input.command_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {
-        argv.extend(args(&["-e", &format!("ROVE_HOOK_LAUNCH={}",input.command_id)]));
+    if input
+        .command_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        argv.extend(args(&[
+            "-e",
+            &format!("ROVE_HOOK_LAUNCH={}", input.command_id),
+        ]));
     }
     argv.extend(args(&["/bin/sh", "-c", "exec \"$0\" \"$@\""]));
     argv.push(binary.to_string_lossy().into_owned());
@@ -1039,17 +1105,13 @@ pub(crate) async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     crate::stream::check_origin(&headers)?;
-    let permit = state
-        .handshakes
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded",
-                "Too many pending WebSocket handshakes",
-            )
-        })?;
+    let permit = state.handshakes.clone().try_acquire_owned().map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "Too many pending WebSocket handshakes",
+        )
+    })?;
     Ok(ws
         .max_message_size(4096)
         .on_upgrade(move |mut socket| async move {
@@ -1121,14 +1183,26 @@ mod tests {
 
     #[test]
     fn native_session_arguments_are_explicit_and_scoped() {
-        let id="00112233-4455-6677-8899-aabbccddeeff";
-        assert_eq!(session_args("claude",Some("attach"),Some(id)).unwrap(),["attach",id]);
-        assert_eq!(session_args("grok",Some("resume"),Some(id)).unwrap(),["--resume",id]);
-        assert!(session_args("grok",Some("attach"),Some(id)).is_err());
-        assert!(session_args("shell",Some("resume"),Some(id)).is_err());
-        assert!(session_args("claude",None,Some(id)).is_err());
-        assert!(session_args("claude",Some("resume"),Some("--help")).is_err());
-        assert!(session_args("grok",None,None).unwrap().is_empty());
+        let id = "00112233-4455-6677-8899-aabbccddeeff";
+        assert_eq!(
+            session_args("claude", Some("attach"), Some(id)).unwrap(),
+            ["attach", id]
+        );
+        assert_eq!(
+            session_args("codex", Some("shared_tui"), Some(id)).unwrap(),
+            ["resume", id]
+        );
+        assert!(session_args("codex", Some("resume"), Some(id)).is_err());
+        assert!(session_args("codex", Some("shared_tui"), Some("--help")).is_err());
+        assert_eq!(
+            session_args("grok", Some("resume"), Some(id)).unwrap(),
+            ["--resume", id]
+        );
+        assert!(session_args("grok", Some("attach"), Some(id)).is_err());
+        assert!(session_args("shell", Some("resume"), Some(id)).is_err());
+        assert!(session_args("claude", None, Some(id)).is_err());
+        assert!(session_args("claude", Some("resume"), Some("--help")).is_err());
+        assert!(session_args("grok", None, None).unwrap().is_empty());
     }
     use axum::{
         body::{Body, to_bytes},

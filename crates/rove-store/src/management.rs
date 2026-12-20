@@ -144,7 +144,10 @@ impl Store {
             .unwrap_or(false))
     }
 
-    pub fn devices(&self, cursor: Option<&str>) -> Result<(Vec<Device>, Option<String>), StoreError> {
+    pub fn devices(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Device>, Option<String>), StoreError> {
         // Pairings are append-only. Resolve an opaque device ID to its indexed insertion order.
         let mut query = self.connection.prepare(
             "SELECT id,name,scope,created_at_ms,revoked_at_ms FROM devices
@@ -152,7 +155,9 @@ impl Store {
                ELSE (SELECT rowid FROM devices WHERE id=?1) END
              ORDER BY rowid DESC LIMIT 129",
         )?;
-        let mut items = query.query_map([cursor], device)?.collect::<Result<Vec<_>, _>>()?;
+        let mut items = query
+            .query_map([cursor], device)?
+            .collect::<Result<Vec<_>, _>>()?;
         let next = (items.len() > 128).then(|| items[127].id.clone());
         items.truncate(128);
         Ok((items, next))
@@ -194,9 +199,22 @@ impl Store {
         }
         Ok(())
     }
+    pub fn read_session_results(
+        &mut self,
+        task: &str,
+        epoch: &str,
+        through: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        Ok(self
+            .connection
+            .execute(READ_SESSION_SQL, params![task, epoch, through, now])?)
+    }
+
     pub fn read_all_notifications(&mut self, now: i64) -> Result<usize, StoreError> {
         Ok(self.connection.execute(
-            "UPDATE workbench_notifications SET read_at_ms=?1 WHERE read_at_ms IS NULL", [now],
+            "UPDATE workbench_notifications SET read_at_ms=?1 WHERE read_at_ms IS NULL",
+            [now],
         )?)
     }
 
@@ -214,17 +232,23 @@ impl Store {
         let tx = self.connection.transaction()?;
         let (predicate, value): (&str, &dyn rusqlite::ToSql) = match &scope {
             NoticeCleanup::One { id } => ("id = ?1", id),
-            NoticeCleanup::Read { through_ms } => ("created_at_ms <= ?1 AND read_at_ms IS NOT NULL", through_ms),
+            NoticeCleanup::Read { through_ms } => {
+                ("created_at_ms <= ?1 AND read_at_ms IS NOT NULL", through_ms)
+            }
             NoticeCleanup::All { through_ms } => ("created_at_ms <= ?1", through_ms),
         };
         let filter = format!("{predicate} AND {HISTORY}");
         // Keep the short-lived delivery IDs for Hook deduplication, not their pending work.
-        tx.execute(&format!(
-            "UPDATE notification_deliveries SET state='obsolete' WHERE state='pending'
+        tx.execute(
+            &format!(
+                "UPDATE notification_deliveries SET state='obsolete' WHERE state='pending'
              AND id IN (SELECT id FROM workbench_notifications WHERE {filter})"
-        ), [value])?;
+            ),
+            [value],
+        )?;
         let count = tx.execute(
-            &format!("DELETE FROM workbench_notifications WHERE {filter}"), [value],
+            &format!("DELETE FROM workbench_notifications WHERE {filter}"),
+            [value],
         )?;
         tx.commit()?;
         Ok(count)
@@ -251,21 +275,38 @@ impl Store {
         let transaction = self.connection.transaction()?;
         transaction.execute("INSERT INTO managed_tasks(task_id,updated_at_ms,snapshot) VALUES (?1,?2,?3) ON CONFLICT(task_id) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,snapshot=excluded.snapshot",params![task.id,task.updated_at_ms,snapshot])?;
         transaction.execute("INSERT INTO workbench_notifications(id,task_id,runtime_epoch,kind,status,created_at_ms,provider,workspace_name,result_title) VALUES (?1,?2,?3,?4,?5,?6,'codex',?7,?8) ON CONFLICT(id) DO UPDATE SET status=excluded.status,runtime_epoch=excluded.runtime_epoch", params![notice.id,notice.task_id,notice.runtime_epoch,notice.kind,notice.status,notice.created_at_ms,task.workspace.name.chars().take(48).collect::<String>(),task.title.chars().take(60).collect::<String>()])?;
-        if notice.kind == "completed" && let Some((text,truncated)) = answer {
+        if notice.kind == "completed"
+            && let Some((text, truncated)) = answer
+        {
             let inserted = transaction.execute(
                 "INSERT INTO notice_answers(id,answer,truncated) VALUES (?1,?2,?3) ON CONFLICT(id) DO NOTHING",
                 params![notice.id,text,truncated])?;
             if inserted == 1 {
-                let plain = text.trim().trim_start_matches("[P]").trim()
-                    .trim_start_matches(['#','>',' ','-']).replace(['*','`'], "");
+                let plain = text
+                    .trim()
+                    .trim_start_matches("[P]")
+                    .trim()
+                    .trim_start_matches(['#', '>', ' ', '-'])
+                    .replace(['*', '`'], "");
                 let mut summary = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-                if let Some((offset,_)) = summary.char_indices().nth(108) {
+                if let Some((offset, _)) = summary.char_indices().nth(108) {
                     summary.truncate(offset);
                     summary.push('…');
                 }
-                transaction.execute("UPDATE workbench_notifications SET summary=?2 WHERE id=?1",
-                    params![notice.id,summary])?;
+                transaction.execute(
+                    "UPDATE workbench_notifications SET summary=?2 WHERE id=?1",
+                    params![notice.id, summary],
+                )?;
             }
+        }
+        if notice.kind == "failed"
+            && let Some(reason) = &task.error
+        {
+            // Diagnostics are only available from authenticated detail, never a push preview.
+            let end = reason.floor_char_boundary(256 * 1024);
+            transaction.execute(
+                "INSERT INTO notice_answers(id,answer,truncated) VALUES (?1,?2,?3) ON CONFLICT(id) DO NOTHING",
+                params![notice.id, &reason[..end], end < reason.len()])?;
         }
         if kind_is_terminal(&notice.kind) {
             transaction.execute("UPDATE workbench_notifications SET status='obsolete' WHERE task_id=?1 AND kind='attention' AND status='open'",[&task.id])?;
@@ -289,6 +330,11 @@ impl Store {
         Ok(saved)
     }
 }
+
+const READ_SESSION_SQL: &str = "UPDATE workbench_notifications SET read_at_ms=?4
+      WHERE task_id=?1 AND runtime_epoch=?2 AND created_at_ms<=?3 AND read_at_ms IS NULL
+        AND ((kind IN ('completed','failed','interrupted') AND status=kind)
+          OR (kind='attention' AND status IN ('obsolete','resolved')))";
 
 fn kind_is_terminal(kind: &str) -> bool {
     matches!(kind, "completed" | "failed" | "interrupted")
@@ -345,6 +391,7 @@ mod tests {
 
     fn task() -> TaskView {
         TaskView {
+            subagent: None,
             history_generation: String::new(),
             id: "task".into(),
             runtime_epoch: "epoch".into(),
@@ -392,29 +439,35 @@ mod tests {
 
     #[test]
     fn push_waits_for_reads_and_rechecks_current_device_preview() {
-        let mut s=Store::open(":memory:").unwrap();
-        s.save_setting("machine_id","machine").unwrap();
-        s.create_ticket("ticket","read",100,1).unwrap();
-        s.exchange_ticket("ticket","token","device","phone",2).unwrap();
-        s.set_push("device",Some(("a",b"sealed")),None).unwrap();
+        let mut s = Store::open(":memory:").unwrap();
+        s.save_setting("machine_id", "machine").unwrap();
+        s.create_ticket("ticket", "read", 100, 1).unwrap();
+        s.exchange_ticket("ticket", "token", "device", "phone", 2)
+            .unwrap();
+        s.set_push("device", Some(("a", b"sealed")), None).unwrap();
         assert!(!s.push_preview("device").unwrap());
-        let mut n=notice("first","completed");
-        n.status="completed".into();
-        let saved=s.save_workbench_result(&task(),&n,Some(("First",false))).unwrap();
-        assert_eq!(saved.workspace_name,Some(task().workspace.name));
-        assert_eq!(saved.provider.as_deref(),Some("codex"));
-        assert_eq!(saved.summary.as_deref(),Some("First"));
+        let mut n = notice("first", "completed");
+        n.status = "completed".into();
+        let saved = s
+            .save_workbench_result(&task(), &n, Some(("First", false)))
+            .unwrap();
+        assert_eq!(saved.workspace_name, Some(task().workspace.name));
+        assert_eq!(saved.provider.as_deref(), Some("codex"));
+        assert_eq!(saved.summary.as_deref(), Some("First"));
         assert!(s.claim_push(2009).unwrap().is_none());
-        s.read_notification("first",100).unwrap();
+        s.read_notification("first", 100).unwrap();
         assert!(s.claim_push(2010).unwrap().is_none());
-        n.id="second".into();
-        s.save_workbench_result(&task(),&n,Some(("Second",false))).unwrap();
-        s.set_push("device",Some(("a",b"sealed")),Some(true)).unwrap();
-        let job=s.claim_push(2010).unwrap().unwrap();
+        n.id = "second".into();
+        s.save_workbench_result(&task(), &n, Some(("Second", false)))
+            .unwrap();
+        s.set_push("device", Some(("a", b"sealed")), Some(true))
+            .unwrap();
+        let job = s.claim_push(2010).unwrap().unwrap();
         assert!(job.preview);
-        assert_eq!(job.summary.as_deref(),Some("Second"));
-        s.set_push("device",Some(("a",b"sealed")),Some(false)).unwrap();
-        let retry=s.claim_push(17010).unwrap().unwrap();
+        assert_eq!(job.summary.as_deref(), Some("Second"));
+        s.set_push("device", Some(("a", b"sealed")), Some(false))
+            .unwrap();
+        let retry = s.claim_push(17010).unwrap().unwrap();
         assert!(retry.summary.is_none() && !retry.preview);
     }
 
@@ -425,7 +478,9 @@ mod tests {
             let id = format!("phone-{i}");
             store.create_ticket(&id, "control", 3000, 0).unwrap();
             store.exchange_ticket(&id, &id, &id, &id, 1).unwrap();
-            store.set_push(&id, Some((&id, b"encrypted")), None).unwrap();
+            store
+                .set_push(&id, Some((&id, b"encrypted")), None)
+                .unwrap();
         }
         let (first, cursor) = store.devices(None).unwrap();
         assert_eq!(first.len(), 128);
@@ -438,9 +493,14 @@ mod tests {
         assert!(store.device_for_token("phone-0").unwrap().is_none());
         assert!(store.device_for_token("phone-1").unwrap().is_some());
         store.native_prompt("prompt", 3, 1000, "open").unwrap();
-        let queued: i64 = store.connection.query_row(
-            "SELECT count(*) FROM push_jobs WHERE id='prompt'", [], |row| row.get(0)
-        ).unwrap();
+        let queued: i64 = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM push_jobs WHERE id='prompt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(queued, 136);
     }
 
@@ -477,31 +537,120 @@ mod tests {
     #[test]
     fn cleanup_removes_saved_results_routes_and_jobs_but_preserves_actions_and_newer_notices() {
         let mut s = Store::open(":memory:").unwrap();
-        s.create_ticket("ticket","read",100,1).unwrap();
-        s.exchange_ticket("ticket","token","device","phone",2).unwrap();
-        s.set_push("device",Some(("a",b"sealed")),None).unwrap();
+        s.create_ticket("ticket", "read", 100, 1).unwrap();
+        s.exchange_ticket("ticket", "token", "device", "phone", 2)
+            .unwrap();
+        s.set_push("device", Some(("a", b"sealed")), None).unwrap();
         let mut n = notice("done", "completed");
         n.status = "completed".into();
-        let saved=s.save_workbench_result(&task(),&n,Some(("answer",false))).unwrap();
-        s.read_notification("done",11).unwrap();
-        n.id="unread".into();
+        let saved = s
+            .save_workbench_result(&task(), &n, Some(("answer", false)))
+            .unwrap();
+        s.read_notification("done", 11).unwrap();
+        n.id = "unread".into();
         s.save_workbench_effect(&task(), &n).unwrap();
-        n.id="new".into();
-        n.created_at_ms=20;
+        n.id = "new".into();
+        n.created_at_ms = 20;
         s.save_workbench_effect(&task(), &n).unwrap();
-        s.native_prompt("permission",10,60,"open").unwrap();
-        s.read_notification("permission",11).unwrap();
-        assert_eq!(s.clear_notifications(NoticeCleanup::One{id:"permission".into()}).unwrap(),0);
-        assert_eq!(s.clear_notifications(NoticeCleanup::Read{through_ms:15}).unwrap(),1);
-        assert!(matches!(s.notice_detail(saved.route.as_ref().unwrap(), true),Err(StoreError::NotFound)));
-        assert_eq!(s.connection.query_row("SELECT count(*) FROM notice_answers",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        assert_eq!(s.connection.query_row("SELECT count(*) FROM push_jobs WHERE id='done'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        assert_eq!(s.clear_notifications(NoticeCleanup::All{through_ms:15}).unwrap(),1);
-        assert_eq!(s.notification("permission").unwrap().status,"open");
-        assert_eq!(s.unread_notifications().unwrap(),1);
-        assert_eq!(s.clear_notifications(NoticeCleanup::One{id:"new".into()}).unwrap(),1);
-        assert_eq!(s.unread_notifications().unwrap(),0);
-        assert_eq!(s.managed_tasks().unwrap().len(),1);
+        s.native_prompt("permission", 10, 60, "open").unwrap();
+        s.read_notification("permission", 11).unwrap();
+        assert_eq!(
+            s.clear_notifications(NoticeCleanup::One {
+                id: "permission".into()
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.clear_notifications(NoticeCleanup::Read { through_ms: 15 })
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            s.notice_detail(saved.route.as_ref().unwrap(), true),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            s.connection
+                .query_row("SELECT count(*) FROM notice_answers", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.connection
+                .query_row("SELECT count(*) FROM push_jobs WHERE id='done'", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.clear_notifications(NoticeCleanup::All { through_ms: 15 })
+                .unwrap(),
+            1
+        );
+        assert_eq!(s.notification("permission").unwrap().status, "open");
+        assert_eq!(s.unread_notifications().unwrap(), 1);
+        assert_eq!(
+            s.clear_notifications(NoticeCleanup::One { id: "new".into() })
+                .unwrap(),
+            1
+        );
+        assert_eq!(s.unread_notifications().unwrap(), 0);
+        assert_eq!(s.managed_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn read_session_covers_other_pages_without_reading_new_results_or_open_requests() {
+        let mut store = Store::open(":memory:").unwrap();
+        let mut n = notice("first", "completed");
+        n.status = "completed".into();
+        for i in 0..70 {
+            n.id = format!("result-{i}");
+            n.created_at_ms = i;
+            store.save_workbench_effect(&task(), &n).unwrap();
+        }
+        store
+            .save_workbench_effect(&task(), &notice("open", "attention"))
+            .unwrap();
+        assert_eq!(
+            store
+                .read_session_results("task", "other", 100, 100)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .read_session_results("task", "epoch", 68, 100)
+                .unwrap(),
+            69
+        );
+        assert_eq!(store.unread_notifications().unwrap(), 2);
+        let plan = store
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {READ_SESSION_SQL}"))
+            .unwrap()
+            .query_row(params!["task", "epoch", 68, 100], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap();
+        assert!(plan.contains("workbench_notifications_task"), "{plan}");
+    }
+
+    #[test]
+    fn failed_notice_keeps_original_diagnostic_out_of_previews() {
+        let mut store = Store::open(":memory:").unwrap();
+        let mut task = task();
+        task.error = Some("original error".into());
+        let mut n = notice("failed", "failed");
+        n.status = "failed".into();
+        store.save_workbench_effect(&task, &n).unwrap();
+        task.error = Some("later error".into());
+        store.save_workbench_effect(&task, &n).unwrap();
+        let detail = store.notice_detail("failed", false).unwrap();
+        assert_eq!(detail["error"], "original error");
+        assert!(detail["answer"].is_null() && detail["summary"].is_null());
     }
 
     #[test]
@@ -569,10 +718,10 @@ mod tests {
         let last = first.last().unwrap();
         let second = store.notifications(last.created_at_ms, &last.id).unwrap();
         assert_eq!(second.len(), 6);
-        assert_eq!(store.read_all_notifications(11).unwrap(),70);
-        assert_eq!(store.unread_notifications().unwrap(),0);
-        assert_eq!(store.notification("request-000").unwrap().status,"open");
-        assert_eq!(store.read_all_notifications(12).unwrap(),0);
+        assert_eq!(store.read_all_notifications(11).unwrap(), 70);
+        assert_eq!(store.unread_notifications().unwrap(), 0);
+        assert_eq!(store.notification("request-000").unwrap().status, "open");
+        assert_eq!(store.read_all_notifications(12).unwrap(), 0);
         assert!(
             second
                 .iter()

@@ -20,8 +20,12 @@ $notifier.Show($toast)
 "#;
 
 fn xml_text(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect::<String>()
-        .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    text.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn message(n: &WebNotification, prefs: &Value, address: SocketAddr, now: i64) -> Option<String> {
@@ -47,7 +51,7 @@ fn message(n: &WebNotification, prefs: &Value, address: SocketAddr, now: i64) ->
     labels.extend(n.provider.as_deref());
     labels.extend(n.result_title.as_deref());
     let title = xml_text(&labels.join(" · "));
-    let text = xml_text(n.summary.as_deref().unwrap_or_else(||notice_text(&n.kind)));
+    let text = xml_text(n.summary.as_deref().unwrap_or_else(|| notice_text(&n.kind)));
     let audio = if prefs["notify_sound"] == false {
         r#"<audio silent="true"/>"#
     } else {
@@ -96,7 +100,7 @@ pub fn start_windows_notify(
     Some(tokio::spawn(async move {
         let mut seen = VecDeque::with_capacity(256);
         loop {
-            let (id,ready) = tokio::select! {
+            let (id, ready) = tokio::select! {
                 _ = shutdown.changed() => break,
                 event = events.recv() => match event {
                     Ok(id) => id,
@@ -194,9 +198,9 @@ mod tests {
                 .unwrap()
                 .contains("本轮已完成")
         );
-        n.result_title=Some("R&D".into());
-        n.summary=Some("完成 <table> & 测试".into());
-        let xml=message(&n,&Value::Null,addr,6).unwrap();
+        n.result_title = Some("R&D".into());
+        n.summary = Some("完成 <table> & 测试".into());
+        let xml = message(&n, &Value::Null, addr, 6).unwrap();
         assert!(xml.contains("R&amp;D") && xml.contains("完成 &lt;table&gt; &amp; 测试"));
         n.read_at_ms = Some(6);
         assert!(message(&n, &Value::Null, addr, 6).is_none());
